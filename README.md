@@ -8,6 +8,7 @@ It provides improved geometry manipulation for polygons and multipolygons — ma
 ## ✨ Features
 
 ### 🔹 Cut Polygon (CutPolygonAction) — **Shortcut: Shift + X**
+[![Demo video](https://img.youtube.com/vi/y0wLNSX7yOI/hqdefault.jpg)](https://youtu.be/y0wLNSX7yOI)
 
 Cuts a multipolygon using a cutting line automatically computed from the user’s selection.
 
@@ -31,6 +32,7 @@ Cuts a multipolygon using a cutting line automatically computed from the user’
 - Combined together, they allow complex multipolygon cuts even across nested relations.
 
 ### 🔹 Unlink Polygon from Ways (UnlinkPolygonAction) — **Shortcut: Shift + G**
+[![Demo video](https://img.youtube.com/vi/B7AbILvJ7Lk/hqdefault.jpg)](https://youtu.be/B7AbILvJ7Lk)
 
 Unlinks polygon geometry from adjacent ways by ungluing shared nodes.
 
