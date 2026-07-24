@@ -3,6 +3,7 @@ package org.openstreetmap.josm.plugins.missingtools.utils;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.data.osm.Way;
+import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.tools.Logging;
 
 import java.util.*;
@@ -13,6 +14,8 @@ import org.jgrapht.graph.DirectedWeightedMultigraph;
 public class RoutingGraph {
 
     private Graph<Node, OsmEdge> graph;
+    private Node routeStart;
+    private Node routeEnd;
 
     /**
      * Create OSM graph for routing
@@ -140,6 +143,14 @@ public class RoutingGraph {
         // Assign the graph to g
         g = graph;
 
+        if (nodes.size() >= 2) {
+            routeStart = nodes.get(0);
+            routeEnd = nodes.get(nodes.size() - 1);
+        } else {
+            routeStart = null;
+            routeEnd = null;
+        }
+
         Logging.trace("Using Dijkstra algorithm");
         DijkstraShortestPath<Node, OsmEdge> routingk = null;
 
@@ -185,7 +196,7 @@ public class RoutingGraph {
         edge.setSpeed(12.1);
         graph.addEdge(from, to, edge);
         // weight = getWeight(way);
-        double weight = getWeight(way, length);
+        double weight = getWeight(way, from, to, length);
         setWeight(edge, length);
         Logging.trace("edge for way {0} (from node {1} to node {2}) has weight: {3}", way.getId(), from.getId(),
                 to.getId(), weight);
@@ -216,7 +227,7 @@ public class RoutingGraph {
      * @param way
      *            the way.
      */
-    private double getWeight(Way way, double length) {
+    private double getWeight(Way way, Node from, Node to, double length) {
         // Default speed if no setting is found
         double speed = 1;
 
@@ -236,6 +247,44 @@ public class RoutingGraph {
         // break;
         // }
         // Return the time spent to traverse the way
-        return length / speed;
+        double baseWeight = length / speed;
+
+        if (routeStart == null || routeEnd == null || routeStart.equals(routeEnd)) {
+            return baseWeight;
+        }
+
+        EastNorth startEn = routeStart.getEastNorth();
+        EastNorth endEn = routeEnd.getEastNorth();
+        EastNorth fromEn = from.getEastNorth();
+        EastNorth toEn = to.getEastNorth();
+
+        if (startEn == null || endEn == null || fromEn == null || toEn == null) {
+            return baseWeight;
+        }
+
+        double segmentLength = Math.max(startEn.distance(endEn), 1e-6);
+        EastNorth midPoint = new EastNorth((fromEn.east() + toEn.east()) / 2.0, (fromEn.north() + toEn.north()) / 2.0);
+        double distanceFromMainLine = distancePointToSegment(midPoint, startEn, endEn);
+
+        // Penalize detours away from the line connecting selected nodes.
+        double detourPenalty = 1.0 + (distanceFromMainLine / segmentLength);
+        return baseWeight * detourPenalty;
+    }
+
+    private static double distancePointToSegment(EastNorth point, EastNorth segmentStart, EastNorth segmentEnd) {
+        double dx = segmentEnd.east() - segmentStart.east();
+        double dy = segmentEnd.north() - segmentStart.north();
+        double lengthSquared = dx * dx + dy * dy;
+
+        if (lengthSquared == 0) {
+            return point.distance(segmentStart);
+        }
+
+        double t = ((point.east() - segmentStart.east()) * dx + (point.north() - segmentStart.north()) * dy)
+                / lengthSquared;
+        t = Math.max(0.0, Math.min(1.0, t));
+
+        EastNorth projection = new EastNorth(segmentStart.east() + t * dx, segmentStart.north() + t * dy);
+        return point.distance(projection);
     }
 }
