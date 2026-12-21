@@ -312,6 +312,32 @@ class CutPolygonActionTest {
     }
 
     @Test
+    void powerLinesCanBeCut() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node tower = map.node(500, 500);
+        tower.put("power", "tower");
+        map.way("power=line voltage=110000", west, tower);
+        map.way("power=minor_line", tower, east);
+
+        cut(west, east);
+
+        assertTwoForests();
+        assertFalse(tower.isDeleted());
+        assertEquals(1, ways("power", "line").size());
+        assertEquals(1, ways("power", "minor_line").size());
+    }
+
+    @Test
+    void borderOfASubstationIsNotAPowerLine() {
+        forest();
+        Node east = map.node(1100, 500);
+        map.closedWay("power=substation", west, east, map.node(500, 1500));
+
+        assertCannotCut("same type", west, east);
+    }
+
+    @Test
     void untaggedWaysCanBeCut() {
         forest();
         Node east = map.node(1100, 500);

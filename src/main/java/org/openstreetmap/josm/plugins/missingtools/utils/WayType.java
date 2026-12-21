@@ -21,6 +21,9 @@ public final class WayType {
     private static final List<String> KEYS = List.of("highway", "railway", "waterway", "power", "man_made",
             "aerialway", "aeroway", "barrier", "natural");
 
+    /** Closed ways with these keys can still be lines, e.g. a roundabout or a fence */
+    private static final List<String> CLOSED_LINE_KEYS = List.of("highway", "railway", "barrier");
+
     private WayType() {
         // Hide default constructor for utilities classes
     }
@@ -61,7 +64,8 @@ public final class WayType {
         return types.isEmpty() ? "-" : String.join(", ", types);
     }
 
+    /** Closed ways such as power=substation or man_made=works are areas, not lines. */
     private static boolean isArea(Way way) {
-        return way.isClosed() && way.hasAreaTags();
+        return way.isClosed() && (way.hasAreaTags() || CLOSED_LINE_KEYS.stream().noneMatch(way::hasKey));
     }
 }
