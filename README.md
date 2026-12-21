@@ -20,11 +20,13 @@ You select two nodes, and the plugin finds the shortest route between them. If t
 1. Select **two nodes** on either side of the part you want to cut (for example on highways, waterways or power lines).
    Each node must be **outside** the multipolygon, **inside a hole** (inner ring), or **on the border of a hole**.
    Optionally, add a **third node inside** the multipolygon that the path should go through. The order of selection does not matter.
+   All nodes must be on ways of the **same type**, for example all on `highway=*` or all on `waterway=*`, or on untagged ways.
    If several multipolygons are near, also select the **multipolygon relation** you want to cut.
 2. Press **Shift + X** once. The plugin checks that everything is ready:
    - the two end nodes are outside the multipolygon or in/on one of its holes, and a third node, if any, is inside it,
    - the multipolygon is complete (all members downloaded) and has a single outer ring,
-   - the nodes are connected by ways, and the shortest route **passes through** the multipolygon.
+   - all nodes are on ways of the same type or on untagged ways,
+   - the nodes are connected by such ways, and the shortest route **passes through** the multipolygon.
 
    If something is missing, a message explains what to fix. Otherwise the found route becomes the **cut path**.
 
@@ -50,7 +52,7 @@ You select two nodes, and the plugin finds the shortest route between them. If t
 
 #### Technical details
 
-- The route is the shortest one over existing ways, with a preference for staying near the straight line between the selected nodes. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
+- The route is the shortest one over existing ways, with a preference for staying near the straight line between the selected nodes. It only uses ways of the same type and untagged ways. The types are `highway`, `railway`, `waterway`, `power`, `man_made`, `aerialway`, `aeroway`, `barrier` and `natural`; the value does not matter. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
 - The multipolygon building and cleanup logic is partly adapted from the **reltoolbox** plugin:
   https://github.com/JOSM/josm-plugins/tree/master/reltoolbox
 

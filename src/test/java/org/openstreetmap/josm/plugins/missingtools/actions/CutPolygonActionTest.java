@@ -296,6 +296,104 @@ class CutPolygonActionTest {
         assertNoLeftovers();
     }
 
+    // ---- way types ----
+
+    @Test
+    void sameTypeWithDifferentValuesCanBeCut() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(500, 500);
+        map.way("waterway=river", west, inForest);
+        map.way("waterway=stream", inForest, east);
+
+        cut(west, east);
+
+        assertTwoForests();
+    }
+
+    @Test
+    void untaggedWaysCanBeCut() {
+        forest();
+        Node east = map.node(1100, 500);
+        Way line = map.way("", west, map.node(500, 500), east);
+
+        cut(west, east);
+
+        assertFalse(line.isDeleted(), "the way of the user is kept");
+        relations("landuse", "forest").forEach(f -> assertValid(f, 0));
+        assertEquals(2, relations("landuse", "forest").size());
+    }
+
+    @Test
+    void untaggedWayCanContinueATaggedWay() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(500, 500);
+        map.way("man_made=pipeline", west, inForest);
+        map.way("", inForest, east);
+
+        cut(west, east);
+
+        assertEquals(2, relations("landuse", "forest").size());
+    }
+
+    @Test
+    void nodesOnDifferentTypesAreRejected() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(500, 500);
+        map.way("highway=track", west, inForest);
+        map.way("waterway=stream", inForest, east);
+
+        assertCannotCut("Found: highway / waterway", west, east);
+    }
+
+    @Test
+    void thirdNodeMustHaveTheSameType() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node onRiver = map.node(500, 700);
+        road(east);
+        map.way("waterway=river", west, onRiver, east);
+
+        // The ends are on both types, so the third node decides
+        cut(west, east, onRiver);
+        assertTrue(cutPathNodes.contains(onRiver));
+        assertTwoForests();
+    }
+
+    @Test
+    void thirdNodeOnAnotherTypeIsRejected() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node onRiver = map.node(500, 700);
+        road(east);
+        map.way("waterway=river", map.node(500, 1100), onRiver);
+
+        assertCannotCut("Found: highway / waterway / highway", west, onRiver, east);
+    }
+
+    @Test
+    void pathDoesNotSwitchToAnotherType() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node a = map.node(-50, 500);
+        Node b = map.node(1050, 500);
+        map.way("highway=track", west, a, map.node(-50, -50), map.node(1050, -50), b, east);
+        map.way("waterway=river", a, map.node(500, 500), b);
+
+        assertCannotCut("outside multipolygon", west, east);
+    }
+
+    @Test
+    void borderOfAnotherAreaIsNotAWayToCutAlong() {
+        forest();
+        Node east = map.node(1100, 500);
+        map.closedWay("landuse=meadow", west, east, map.node(500, 1500));
+
+        assertCannotCut("same type", west, east);
+    }
+
     // ---- checks on Shift+X ----
 
     @Test
@@ -340,8 +438,11 @@ class CutPolygonActionTest {
     @Test
     void nodesMustBeConnected() {
         forest();
+        Node east = map.node(1100, 500);
+        road(map.node(800, 500));
+        map.way("highway=track", map.node(900, 500), east);
 
-        assertCannotCut("not connected", west, map.node(1100, 500));
+        assertCannotCut("not connected", west, east);
     }
 
     @Test

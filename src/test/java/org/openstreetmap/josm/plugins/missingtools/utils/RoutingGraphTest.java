@@ -48,7 +48,7 @@ class RoutingGraphTest {
         map.way("highway=track", west, map.node(500, 600), east);
         map.way("highway=track", west, east);
 
-        assertEquals(List.of(west, east), new RoutingGraph(west, east, List.of()).findRoute());
+        assertEquals(List.of(west, east), new RoutingGraph(west, east, way -> true).findRoute());
     }
 
     @Test
@@ -57,14 +57,14 @@ class RoutingGraphTest {
         map.way("highway=track", west, detour, east);
         Way direct = map.way("highway=track", west, east);
 
-        assertEquals(List.of(west, detour, east), new RoutingGraph(west, east, List.of(direct)).findRoute());
+        assertEquals(List.of(west, detour, east), new RoutingGraph(west, east, way -> way != direct).findRoute());
     }
 
     @Test
     void noRouteIfNodesAreNotConnected() {
         map.way("highway=track", west, map.node(500, 600));
 
-        assertTrue(new RoutingGraph(west, east, List.of()).findRoute().isEmpty());
+        assertTrue(new RoutingGraph(west, east, way -> true).findRoute().isEmpty());
     }
 
     @Test

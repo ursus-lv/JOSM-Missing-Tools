@@ -1,7 +1,6 @@
 package org.openstreetmap.josm.plugins.missingtools.utils;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -9,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.osm.Node;
@@ -33,21 +33,21 @@ public class RoutingGraph {
 
     private final Node routeStart;
     private final Node routeEnd;
-    private final Set<Way> excludedWays;
+    private final Predicate<Way> usableWays;
 
     private final EastNorth startEn;
     private final EastNorth endEn;
     private final double mainLineLength;
 
     /**
-     * @param start        route start
-     * @param end          route end
-     * @param excludedWays ways the route must not use
+     * @param start      route start
+     * @param end        route end
+     * @param usableWays decides which ways the route may use
      */
-    public RoutingGraph(Node start, Node end, Collection<Way> excludedWays) {
+    public RoutingGraph(Node start, Node end, Predicate<Way> usableWays) {
         this.routeStart = start;
         this.routeEnd = end;
-        this.excludedWays = new HashSet<>(excludedWays);
+        this.usableWays = usableWays;
         this.startEn = start.getEastNorth();
         this.endEn = end.getEastNorth();
         this.mainLineLength = startEn != null && endEn != null ? Math.max(startEn.distance(endEn), 1e-6) : 0;
@@ -88,7 +88,7 @@ public class RoutingGraph {
 
             double currentDist = dist.get(current);
             for (Way way : current.getParentWays()) {
-                if (way.isDeleted() || way.isIncomplete() || excludedWays.contains(way)) {
+                if (way.isDeleted() || way.isIncomplete() || !usableWays.test(way)) {
                     continue;
                 }
                 int count = way.getNodesCount();

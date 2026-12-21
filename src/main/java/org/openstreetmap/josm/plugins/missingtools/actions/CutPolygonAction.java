@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -76,6 +77,7 @@ import org.openstreetmap.josm.gui.util.ModifierExListener;
 import org.openstreetmap.josm.plugins.missingtools.utils.NodeWayUtils;
 import org.openstreetmap.josm.plugins.missingtools.utils.PolygonCrossing;
 import org.openstreetmap.josm.plugins.missingtools.utils.RoutingGraph;
+import org.openstreetmap.josm.plugins.missingtools.utils.WayType;
 
 import org.openstreetmap.josm.plugins.utilsplugin2.actions.SplitObjectAction;
 import org.openstreetmap.josm.tools.CheckParameterUtil;
@@ -428,10 +430,22 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                             + "The other two must be outside it or in one of its holes.", relationName));
         }
 
-        // 5. the route can be used for cutting
-        List<Node> routeNodes = findRoute(waypoints, relation.getMemberPrimitives(Way.class));
+        // 5. all nodes on ways of the same type, e.g. highway, or on untagged ways
+        Set<Way> border = new HashSet<>(relation.getMemberPrimitives(Way.class));
+        List<String> types = WayType.findCommonTypes(waypoints, border);
+        if (types.isEmpty()) {
+            return cannotCut(tr("All selected nodes must be on ways of the same type (for example highway or waterway) "
+                    + "or on untagged ways.\nFound: {0}", waypoints.stream()
+                            .map(node -> WayType.describe(node, border)).collect(Collectors.joining(" / "))));
+        }
+
+        // 6. the route can be used for cutting
+        List<Node> routeNodes = findRoute(waypoints, target, types, border);
         if (routeNodes.isEmpty()) {
-            return cannotCut(tr("The selected nodes are not connected by ways."));
+            return cannotCut(types.contains(WayType.UNTAGGED)
+                    ? tr("The selected nodes are not connected by untagged ways.")
+                    : tr("The selected nodes are not connected by ways of the same type ({0}) or untagged ways.",
+                            String.join(", ", types)));
         }
         if (!target.passesThrough(routeNodes)) {
             // The nodes stay selected, so only the third one has to be added
@@ -481,15 +495,32 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     }
 
     /**
-     * Shortest route through all waypoints. The border of the polygon is not used.
+     * Shortest route through all waypoints, using ways of one type and untagged ways.
+     * If several types are possible, the first one that leads through the polygon is
+     * used. The border of the polygon is not used.
      *
      * @return the route, or an empty list if the waypoints are not connected
      */
-    private static List<Node> findRoute(List<Node> waypoints, Collection<Way> polygonBorder) {
+    private static List<Node> findRoute(List<Node> waypoints, PolygonCrossing polygon, List<String> types,
+            Set<Way> border) {
+        List<Node> outside = Collections.emptyList();
+        for (String type : types) {
+            List<Node> route = findRoute(waypoints, way -> !border.contains(way) && WayType.matches(way, type));
+            if (polygon.passesThrough(route)) {
+                return route;
+            }
+            if (outside.isEmpty()) {
+                outside = route;
+            }
+        }
+        return outside;
+    }
+
+    private static List<Node> findRoute(List<Node> waypoints, Predicate<Way> usableWays) {
         List<Node> route = new ArrayList<>();
         route.add(waypoints.get(0));
         for (int i = 1; i < waypoints.size(); i++) {
-            List<Node> part = new RoutingGraph(waypoints.get(i - 1), waypoints.get(i), polygonBorder).findRoute();
+            List<Node> part = new RoutingGraph(waypoints.get(i - 1), waypoints.get(i), usableWays).findRoute();
             if (part.size() < 2) {
                 return Collections.emptyList();
             }
