@@ -175,6 +175,8 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     transient ParallelWays pWaysMirrored;
     /** Offset of the previewed ways in projected units */
     double currentOffset;
+    /** Why the last cut could not start, read by tests */
+    String lastWarning;
     transient Set<Way> sourceWays;
     private EastNorth helperLineStart;
     private EastNorth helperLineEnd;
@@ -392,21 +394,19 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             return false;
         }
 
-        // 1. exactly two nodes
-        Collection<Node> selectedNodes = ds.getSelectedNodes();
-        if (selectedNodes.size() != 2) {
-            return cannotCut(tr("Select exactly 2 nodes, each outside the multipolygon or in one of its holes (selected: {0}).",
+        // 1. two ends, and optionally a node inside the polygon to route through
+        List<Node> selectedNodes = new ArrayList<>(ds.getSelectedNodes());
+        if (selectedNodes.size() != 2 && selectedNodes.size() != 3) {
+            return cannotCut(tr("Select 2 nodes, each outside the multipolygon or in one of its holes (selected: {0}).\n"
+                    + "Optionally add a third node inside the multipolygon that the path should go through.",
                     selectedNodes.size()));
         }
-        List<Node> selectedNodesList = new ArrayList<>(selectedNodes);
-        Node startNode = selectedNodesList.get(0);
-        Node endNode = selectedNodesList.get(1);
-        if (!startNode.isLatLonKnown() || !endNode.isLatLonKnown()) {
+        if (!selectedNodes.stream().allMatch(Node::isLatLonKnown)) {
             return cannotCut(tr("Selected nodes are incomplete."));
         }
 
         // 2. a complete multipolygon to cut
-        PolygonCrossing target = findPolygonToCut(startNode, endNode);
+        PolygonCrossing target = findPolygonToCut(selectedNodes);
         if (target == null) {
             return cannotCut(tr("No complete multipolygon found between the selected nodes.\n"
                     + "Download all relation members, or also select the multipolygon relation to cut."));
@@ -419,23 +419,30 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             return false;
         }
 
-        // 4. both nodes outside the polygon, in a hole or on the border of a hole
-        if (!isValidCutEnd(target, startNode) || !isValidCutEnd(target, endNode)) {
-            return cannotCut(tr("Both selected nodes must be outside multipolygon {0} or in one of its holes.",
-                    relationName));
+        // 4. ends outside the polygon, in a hole or on the border of a hole
+        List<Node> waypoints = orderWaypoints(target, selectedNodes);
+        if (waypoints.isEmpty()) {
+            return cannotCut(selectedNodes.size() == 2
+                    ? tr("Both selected nodes must be outside multipolygon {0} or in one of its holes.", relationName)
+                    : tr("With 3 nodes, exactly one must be inside multipolygon {0}. "
+                            + "The other two must be outside it or in one of its holes.", relationName));
         }
 
-        // 5. a usable route through the polygon
-        List<Node> routeNodes = new RoutingGraph(startNode, endNode, target).findRoute();
-        if (routeNodes.size() < 2) {
-            return cannotCut(tr("No route through multipolygon {0} found between the selected nodes.\n"
-                    + "Both nodes must be connected by ways that pass through the polygon.", relationName));
+        // 5. the route can be used for cutting
+        List<Node> routeNodes = findRoute(waypoints, relation.getMemberPrimitives(Way.class));
+        if (routeNodes.isEmpty()) {
+            return cannotCut(tr("The selected nodes are not connected by ways."));
+        }
+        if (!target.passesThrough(routeNodes)) {
+            // The nodes stay selected, so only the third one has to be added
+            return cannotCut(tr("The cutting path is outside multipolygon {0}.\n"
+                    + "Also select a node inside the multipolygon that the path should go through, "
+                    + "then start Polygon Cut again. If the way has no node there, add one first.", relationName));
         }
         if (new HashSet<>(routeNodes).size() != routeNodes.size()) {
-            // Path enters the polygon and comes back the same way, offset ways would be
-            // degenerate
-            return cannotCut(tr("Route through the multipolygon doubles back on itself.\n"
-                    + "Select other nodes on opposite sides of the polygon."));
+            // Offset ways would be degenerate
+            return cannotCut(tr("The cutting path doubles back on itself.\n"
+                    + "Select another node inside the multipolygon, on a way that leads through it."));
         }
 
         // A node on the border of a hole: continue the path into the hole, the offset
@@ -451,10 +458,44 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         relationsToKeep.remove(relation);
 
         createCutPath(routeNodes, addedNodes);
-        cutEndNodes = selectedNodesList;
+        cutNodes = selectedNodes;
         new Notification(tr("Cut path ready. Drag it to set the cut width, release the mouse button to cut."))
                 .setIcon(JOptionPane.INFORMATION_MESSAGE).show();
         return true;
+    }
+
+    /**
+     * Sorts the selected nodes for routing, independent of the selection order: with
+     * 3 nodes, the one inside the polygon comes between the two ends.
+     *
+     * @return the sorted nodes, or an empty list if the nodes do not fit the polygon
+     */
+    private List<Node> orderWaypoints(PolygonCrossing polygon, List<Node> nodes) {
+        List<Node> result = new ArrayList<>(nodes);
+        result.removeIf(node -> !isValidCutEnd(polygon, node));
+        if (result.size() != 2) {
+            return Collections.emptyList();
+        }
+        nodes.stream().filter(node -> !result.contains(node)).findFirst().ifPresent(node -> result.add(1, node));
+        return result;
+    }
+
+    /**
+     * Shortest route through all waypoints. The border of the polygon is not used.
+     *
+     * @return the route, or an empty list if the waypoints are not connected
+     */
+    private static List<Node> findRoute(List<Node> waypoints, Collection<Way> polygonBorder) {
+        List<Node> route = new ArrayList<>();
+        route.add(waypoints.get(0));
+        for (int i = 1; i < waypoints.size(); i++) {
+            List<Node> part = new RoutingGraph(waypoints.get(i - 1), waypoints.get(i), polygonBorder).findRoute();
+            if (part.size() < 2) {
+                return Collections.emptyList();
+            }
+            route.addAll(part.subList(1, part.size()));
+        }
+        return route;
     }
 
     /** A cut may start/end outside the polygon, in a hole or on the border of a hole. */
@@ -488,7 +529,8 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         return true;
     }
 
-    private static boolean cannotCut(String reason) {
+    private boolean cannotCut(String reason) {
+        lastWarning = reason;
         new Notification(tr("Cannot start Polygon Cut:") + "\n" + reason)
                 .setIcon(JOptionPane.WARNING_MESSAGE).setDuration(Notification.TIME_LONG).show();
         return false;
@@ -527,17 +569,16 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     }
 
     /**
-     * Picks the multipolygon the cut path must pass through.
+     * Picks the multipolygon to cut.
      * <ol>
      * <li>A selected multipolygon relation, if any.</li>
-     * <li>Otherwise the complete multipolygon that the straight line between the
-     * two nodes passes through the most.</li>
+     * <li>Otherwise the complete multipolygon that the nodes fit to, and that the
+     * straight line through them passes through the most.</li>
      * </ol>
      *
-     * @return polygon helper, or {@code null} if none found (plain shortest route
-     *         is used then)
+     * @return polygon helper, or {@code null} if none found
      */
-    private PolygonCrossing findPolygonToCut(Node start, Node end) {
+    private PolygonCrossing findPolygonToCut(List<Node> nodes) {
         for (Relation r : ds.getSelectedRelations()) {
             if (r.isMultipolygon()) {
                 PolygonCrossing pc = PolygonCrossing.of(r);
@@ -547,20 +588,14 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             }
         }
 
-        EastNorth a = start.getEastNorth();
-        EastNorth b = end.getEastNorth();
-        if (a == null || b == null) {
-            return null;
-        }
-
         // Only relations whose bbox touches the straight line's bbox can be crossed by
         // it; avoids building geometry for every multipolygon in the data set
-        BBox lineBox = new BBox(start);
-        lineBox.add(end);
+        BBox lineBox = new BBox(nodes.get(0));
+        nodes.forEach(lineBox::add);
 
         PolygonCrossing best = null;
         double bestLength = 0;
-        // Crossed, but a node lies inside it. Only returned to explain the problem.
+        // Crossed, but the nodes do not fit to it. Only returned to explain the problem.
         PolygonCrossing unusable = null;
         for (Relation r : ds.searchRelations(lineBox)) {
             if (r.isDeleted() || !"multipolygon".equals(r.get("type")) || r.hasIncompleteMembers()) {
@@ -570,9 +605,16 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             if (pc == null) {
                 continue;
             }
-            double inside = pc.insideLength(a, b);
-            if (inside > 0 && !(isValidCutEnd(pc, start) && isValidCutEnd(pc, end))) {
-                unusable = pc;
+            List<Node> waypoints = orderWaypoints(pc, nodes);
+            List<Node> line = waypoints.isEmpty() ? nodes : waypoints;
+            double inside = 0;
+            for (int i = 1; i < line.size(); i++) {
+                inside += pc.insideLength(line.get(i - 1).getEastNorth(), line.get(i).getEastNorth());
+            }
+            if (waypoints.isEmpty()) {
+                if (inside > 0) {
+                    unusable = pc;
+                }
                 continue;
             }
             if (inside > bestLength) {
@@ -581,7 +623,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             }
         }
         if (best != null) {
-            Logging.info("Cut path will be routed through relation " + best.getRelation().getUniqueId());
+            Logging.info("Relation to cut: " + best.getRelation().getUniqueId());
         }
         return best != null ? best : unusable;
     }
@@ -703,8 +745,8 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     /** The command that created the cut path; also the marker before the offset ways. */
     private Command cutPathCommand;
 
-    /** The two nodes the user selected for the current cut path. */
-    private List<Node> cutEndNodes;
+    /** The nodes the user selected for the current cut path. */
+    private List<Node> cutNodes;
     /** Relations that existed before the cut, without the one being cut. Never modified. */
     private Set<Relation> relationsToKeep = Collections.emptySet();
 
@@ -754,9 +796,9 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     void discardUnusedCutPath() {
         if (cutPathCommand != null && lastUndoCommand() == cutPathCommand) {
             rollbackTo(markerBeforeCutPath);
-            // Select the two nodes again, so Shift+X can simply be repeated
-            if (ds != null && cutEndNodes != null) {
-                ds.setSelected(cutEndNodes.stream().filter(n -> n.getDataSet() == ds && !n.isDeleted()).toList());
+            // Select the nodes again, so Shift+X can simply be repeated
+            if (ds != null && cutNodes != null) {
+                ds.setSelected(cutNodes.stream().filter(n -> n.getDataSet() == ds && !n.isDeleted()).toList());
             }
         }
         clearCutState();
@@ -766,7 +808,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         markerBeforeCutPath = null;
         cutPathCommand = null;
         cutPathId = 0;
-        cutEndNodes = null;
+        cutNodes = null;
     }
 
     private boolean validateRelation(Relation relation) {

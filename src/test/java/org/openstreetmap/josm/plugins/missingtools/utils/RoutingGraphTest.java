@@ -16,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.data.osm.Relation;
+import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.plugins.missingtools.TestMap;
 
 /** Forest from (0,0) to (1000,1000), routes run from west to east. */
@@ -43,42 +44,45 @@ class RoutingGraphTest {
     }
 
     @Test
-    void routeGoesThroughPolygonEvenIfTheWayAroundIsShorter() {
-        Node inForest = map.node(500, 600);
-        map.way("highway=track", west, inForest, east);
+    void shortestRouteIsFound() {
+        map.way("highway=track", west, map.node(500, 600), east);
         map.way("highway=track", west, east);
 
-        assertEquals(List.of(west, east), new RoutingGraph(west, east, null).findRoute());
-        assertEquals(List.of(west, inForest, east),
-                new RoutingGraph(west, east, PolygonCrossing.of(forest)).findRoute());
+        assertEquals(List.of(west, east), new RoutingGraph(west, east, List.of()).findRoute());
     }
 
     @Test
-    void noRouteIfNoWayPassesThroughPolygon() {
-        map.way("highway=track", west, east);
+    void excludedWaysAreNotUsed() {
+        Node detour = map.node(500, 600);
+        map.way("highway=track", west, detour, east);
+        Way direct = map.way("highway=track", west, east);
 
-        assertTrue(new RoutingGraph(west, east, PolygonCrossing.of(forest)).findRoute().isEmpty());
+        assertEquals(List.of(west, detour, east), new RoutingGraph(west, east, List.of(direct)).findRoute());
     }
 
     @Test
-    void polygonBorderIsNotUsedAsRoute() {
-        Node corner1 = forest.getMember(0).getWay().getNode(0);
-        Node corner2 = forest.getMember(0).getWay().getNode(1);
-        map.way("highway=track", west, corner1);
-        map.way("highway=track", corner2, east);
+    void noRouteIfNodesAreNotConnected() {
+        map.way("highway=track", west, map.node(500, 600));
 
-        assertTrue(new RoutingGraph(west, east, PolygonCrossing.of(forest)).findRoute().isEmpty());
+        assertTrue(new RoutingGraph(west, east, List.of()).findRoute().isEmpty());
     }
 
     @Test
-    void roadGluedToTheBorderDoesNotPassThroughPolygon() {
+    void routePassesThroughPolygon() {
+        PolygonCrossing crossing = PolygonCrossing.of(forest);
+
+        assertTrue(crossing.passesThrough(List.of(west, map.node(500, 600), east)));
+        assertFalse(crossing.passesThrough(List.of(west, east)));
+    }
+
+    @Test
+    void routeAlongTheBorderDoesNotPassThroughPolygon() {
         // Slanted borders, where rounding puts points on either side of the line
         Node[] corners = { map.node(3, 2000), map.node(1017, 2031), map.node(989, 3013), map.node(-29, 2977) };
         Relation slanted = map.multipolygon("landuse=forest", map.closedWay("", corners));
-        map.way("highway=track", west, corners[0], corners[1], corners[2], corners[3], corners[0]);
-        map.way("highway=track", corners[2], east);
 
-        assertTrue(new RoutingGraph(west, east, PolygonCrossing.of(slanted)).findRoute().isEmpty());
+        assertFalse(PolygonCrossing.of(slanted)
+                .passesThrough(List.of(west, corners[0], corners[1], corners[2], corners[3], corners[0])));
     }
 
     @Test

@@ -11,7 +11,7 @@ It provides improved geometry manipulation for polygons and multipolygons — ma
 [![Demo video](https://img.youtube.com/vi/y0wLNSX7yOI/hqdefault.jpg)](https://youtu.be/y0wLNSX7yOI)
 
 Cuts a strip out of a multipolygon along existing ways, for example where a road, river or power line crosses a forest.
-You select two nodes, and the plugin finds the cutting line between them.
+You select two nodes, and the plugin finds the shortest route between them. If that route is not the one you want, a third node sets where it goes.
 
 > The video shows version 1.0.0, where Shift + X had to be held during the whole cut. Now you press it only once, as described below.
 
@@ -19,13 +19,16 @@ You select two nodes, and the plugin finds the cutting line between them.
 
 1. Select **two nodes** on either side of the part you want to cut (for example on highways, waterways or power lines).
    Each node must be **outside** the multipolygon, **inside a hole** (inner ring), or **on the border of a hole**.
+   Optionally, add a **third node inside** the multipolygon that the path should go through. The order of selection does not matter.
    If several multipolygons are near, also select the **multipolygon relation** you want to cut.
 2. Press **Shift + X** once. The plugin checks that everything is ready:
-   - exactly 2 nodes are selected, each outside the multipolygon or in/on one of its holes,
+   - the two end nodes are outside the multipolygon or in/on one of its holes, and a third node, if any, is inside it,
    - the multipolygon is complete (all members downloaded) and has a single outer ring,
-   - a route between the nodes exists that **passes through** the multipolygon.
+   - the nodes are connected by ways, and the shortest route **passes through** the multipolygon.
 
    If something is missing, a message explains what to fix. Otherwise the found route becomes the **cut path**.
+
+   If the route is **outside the multipolygon**, your nodes stay selected. Hold **Shift** and click a node inside the multipolygon, then press **Shift + X** again. If the way has no node there, add one first.
 3. **Press the left mouse button on the cut path and drag** away from it. No keys need to be held.
    Two parallel cutting lines follow the mouse (hold **Shift** to toggle snapping).
 4. **Release the mouse button**. The strip between the two lines is removed:
@@ -47,7 +50,7 @@ You select two nodes, and the plugin finds the cutting line between them.
 
 #### Technical details
 
-- The route is the shortest one over existing ways that passes through the polygon, with a preference for staying near the straight line between the two nodes. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
+- The route is the shortest one over existing ways, with a preference for staying near the straight line between the selected nodes. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
 - The multipolygon building and cleanup logic is partly adapted from the **reltoolbox** plugin:
   https://github.com/JOSM/josm-plugins/tree/master/reltoolbox
 

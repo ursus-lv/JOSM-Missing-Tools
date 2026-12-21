@@ -45,6 +45,7 @@ class CutPolygonActionTest {
     private CutPolygonAction action;
     private Node west;
     private Node holeBorder;
+    private List<Node> cutPathNodes;
 
     @BeforeAll
     static void initJosm() {
@@ -69,10 +70,7 @@ class CutPolygonActionTest {
 
         cut(west, east);
 
-        List<Relation> forests = relations("landuse", "forest");
-        assertEquals(2, forests.size());
-        forests.forEach(f -> assertValid(f, 0));
-        assertNoLeftovers();
+        assertTwoForests();
     }
 
     @Test
@@ -216,23 +214,118 @@ class CutPolygonActionTest {
         assertEquals(1, undoCount());
     }
 
-    // ---- checks on Shift+X ----
+    // ---- route through a third node ----
 
     @Test
-    void exactlyTwoNodesAreNeeded() {
+    void pathOutsideThePolygonAsksForAThirdNode() {
         forest();
-        road(map.node(1100, 500));
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(500, 900);
+        map.way("highway=track", west, map.node(-100, -20), map.node(1100, -20), east);
+        map.way("highway=track", west, map.node(-100, 2000), inForest, map.node(1100, 2000), east);
 
-        assertCannotCut(west);
+        assertCannotCut("outside multipolygon", west, east);
+        assertEquals(Set.of(west, east), Set.copyOf(map.ds.getSelectedNodes()), "nodes stay selected");
+
+        cut(west, east, inForest);
+
+        assertTwoForests();
     }
 
     @Test
-    void nodeInsideThePolygonIsRejected() {
+    void selectionOrderOfThreeNodesDoesNotMatter() {
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(500, 500);
+        forest();
+        map.way("highway=track", west, inForest, east);
+
+        for (List<Node> order : List.of(List.of(west, inForest, east), List.of(inForest, west, east),
+                List.of(east, west, inForest))) {
+            map.ds.setSelected(order);
+            assertTrue(action.prepareCut());
+            assertEquals(3, cutPath().getNodesCount());
+            assertEquals(inForest, cutPath().getNode(1));
+            action.discardUnusedCutPath();
+            assertEquals(Set.copyOf(order), Set.copyOf(map.ds.getSelectedNodes()), "all 3 are selected again");
+        }
+    }
+
+    @Test
+    void thirdNodeChoosesBetweenTwoRoutesThroughThePolygon() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node north = map.node(500, 900);
+        map.way("highway=track", west, map.node(500, 500), east);
+        map.way("highway=track", west, north, east);
+
+        cut(west, north, east);
+
+        assertTrue(cutPathNodes.contains(north));
+        assertTwoForests();
+    }
+
+    @Test
+    void thirdNodeChoosesThePolygon() {
+        Relation forest = forest();
+        Relation other = map.multipolygon("landuse=meadow", map.rectangle("", 0, 1100, 1000, 1500));
+        Node east = map.node(1100, 500);
+        Node inMeadow = map.node(500, 1300);
+        road(east);
+        map.way("highway=track", west, map.node(-100, 1300), inMeadow, map.node(1100, 1300), east);
+
+        cut(west, east, inMeadow);
+
+        assertEquals(List.of(forest), relations("landuse", "forest"));
+        assertEquals(2, relations("landuse", "meadow").size());
+        assertEquals(1, forest.getMembersCount());
+        assertNoLeftovers();
+    }
+
+    @Test
+    void thirdNodeWorksWhenCuttingIntoAHole() {
+        Relation forest = forestWithHole("");
+        Node inForest = map.node(200, 600);
+        Node inHole = map.node(550, 500);
+        road(inHole);
+        map.way("highway=track", west, inForest, inHole);
+
+        cut(inHole, inForest, west);
+
+        assertTrue(cutPathNodes.contains(inForest));
+        assertValid(forest, 0);
+        assertNoLeftovers();
+    }
+
+    // ---- checks on Shift+X ----
+
+    @Test
+    void twoOrThreeNodesAreNeeded() {
+        forest();
+        Node east = map.node(1100, 500);
+        road(east);
+
+        assertCannotCut("selected: 1", west);
+        assertCannotCut("selected: 4", west, east, map.node(500, 500), map.node(600, 600));
+    }
+
+    @Test
+    void endInsideThePolygonIsRejected() {
         forest();
         Node inForest = map.node(800, 500);
         road(inForest);
 
-        assertCannotCut(west, inForest);
+        assertCannotCut("Both selected nodes must be outside", west, inForest);
+    }
+
+    @Test
+    void threeNodesNeedExactlyOneInside() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node inForest = map.node(800, 500);
+        road(east);
+
+        assertCannotCut("exactly one must be inside", west, east, map.node(500, 1100));
+        assertCannotCut("exactly one must be inside", west, inForest, map.node(500, 500));
     }
 
     @Test
@@ -241,18 +334,36 @@ class CutPolygonActionTest {
         Node north = map.node(-100, 900);
         map.way("highway=track", west, north);
 
-        assertCannotCut(west, north);
+        assertCannotCut("No complete multipolygon", west, north);
     }
 
     @Test
-    void routeThatDoublesBackIsRejected() {
+    void nodesMustBeConnected() {
+        forest();
+
+        assertCannotCut("not connected", west, map.node(1100, 500));
+    }
+
+    @Test
+    void pathThatDoublesBackIsRejected() {
         forest();
         Node east = map.node(1100, 500);
         Node junction = map.node(-50, -50);
+        Node deadEnd = map.node(100, 100);
         map.way("highway=track", west, junction, map.node(1050, -50), east);
-        map.way("highway=track", junction, map.node(100, 100));
+        map.way("highway=track", junction, deadEnd);
 
-        assertCannotCut(west, east);
+        assertCannotCut("doubles back", west, east, deadEnd);
+    }
+
+    @Test
+    void roadGluedToTheBorderIsOutside() {
+        Relation forest = forest();
+        Way border = forest.getMember(0).getWay();
+        Node east = map.node(1100, 500);
+        map.way("highway=track", west, border.getNode(0), border.getNode(1), east);
+
+        assertCannotCut("outside multipolygon", west, east);
     }
 
     // ---- helpers ----
@@ -275,12 +386,24 @@ class CutPolygonActionTest {
         map.way("highway=track", west, map.node(200, 510), end);
     }
 
-    private void cut(Node start, Node end) {
-        map.ds.setSelected(start, end);
-        assertTrue(action.prepareCut(), "cut can start");
+    private void cut(Node... selected) {
+        map.ds.setSelected(selected);
+        assertTrue(action.prepareCut(), () -> "cut can start: " + action.lastWarning);
+        cutPathNodes = List.copyOf(cutPath().getNodes());
         drag(HALF_WIDTH);
         assertTrue(action.commitOffsetWays(), "parallel ways are created");
         assertTrue(action.performCut(), "cut is completed");
+    }
+
+    private Way cutPath() {
+        return action.sourceWays.iterator().next();
+    }
+
+    private void assertTwoForests() {
+        List<Relation> forests = relations("landuse", "forest");
+        assertEquals(2, forests.size());
+        forests.forEach(f -> assertValid(f, 0));
+        assertNoLeftovers();
     }
 
     /** Does what dragging the mouse does. */
@@ -293,10 +416,11 @@ class CutPolygonActionTest {
         action.pWaysMirrored.changeOffset(-offset);
     }
 
-    private void assertCannotCut(Node... selected) {
+    private void assertCannotCut(String warning, Node... selected) {
         map.ds.setSelected(selected);
         Set<String> before = snapshot();
         assertFalse(action.prepareCut());
+        assertTrue(action.lastWarning.contains(warning), action.lastWarning);
         assertEquals(before, snapshot());
         assertEquals(0, undoCount());
     }

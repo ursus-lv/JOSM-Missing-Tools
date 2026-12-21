@@ -227,4 +227,14 @@ public final class PolygonCrossing {
     public boolean passesThrough(EastNorth a, EastNorth b) {
         return insideLength(a, b) > EPS;
     }
+
+    /** True if any part of the route passes through the interior of the outer ring(s). */
+    public boolean passesThrough(List<Node> route) {
+        for (int i = 1; i < route.size(); i++) {
+            if (passesThrough(route.get(i - 1).getEastNorth(), route.get(i).getEastNorth())) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
