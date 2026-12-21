@@ -8,6 +8,8 @@ repositories {
 }
 
 dependencies {
+    // Only installed for runJosm/debugJosm. The released jar does not require it.
+    "requiredPlugin"("org.openstreetmap.josm.plugins:reltoolbox:1.0-SNAPSHOT") { isChanging = true }
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.14.5")
 }
@@ -58,7 +60,6 @@ josm {
     minJosmVersion = "19017"
     canLoadAtRuntime = true
     pluginDependencies.add("utilsplugin2")
-    pluginDependencies.add("reltoolbox")
     minJavaVersion = 21
   }
 }

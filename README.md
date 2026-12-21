@@ -77,7 +77,7 @@ Useful when:
 
 ## 📦 Installation
 
-Requires **JOSM 19017** or newer and **Java 21** or newer. The plugin also needs the JOSM plugins **utilsplugin2** and **reltoolbox**.
+Requires **JOSM 19017** or newer and **Java 21** or newer. The plugin also needs the JOSM plugin **utilsplugin2**.
 
 1. Download the `.jar` file from the [releases page](https://github.com/ursus-lv/JOSM-Missing-Tools/releases), or [build it yourself](#-building-from-source).
 2. Copy it to the JOSM plugins folder:
