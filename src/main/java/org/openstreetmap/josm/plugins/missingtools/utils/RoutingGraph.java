@@ -1,274 +1,184 @@
 package org.openstreetmap.josm.plugins.missingtools.utils;
 
-import org.openstreetmap.josm.data.osm.DataSet;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+
+import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.osm.Node;
 import org.openstreetmap.josm.data.osm.Way;
-import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.tools.Logging;
 
-import java.util.*;
-import org.jgrapht.Graph;
-import org.jgrapht.alg.DijkstraShortestPath;
-import org.jgrapht.graph.DirectedWeightedMultigraph;
-
+/**
+ * Routes a cut path between two nodes over existing ways.
+ * <p>
+ * The search is an A* over JOSM's own node/way topology. No graph is built up
+ * front: neighbours are taken from {@link Node#getParentWays()} on demand, so
+ * only the area around the route is explored. This keeps the UI responsive
+ * on large data sets.
+ * <p>
+ * When a multipolygon to cut is given, every node exists in two layers: layer 0
+ * ("not yet passed through the polygon") and layer 1 ("already passed
+ * through"). A segment whose interior crosses the polygon leads from layer 0 to
+ * layer 1. Routing from {@code (start, 0)} to {@code (end, 1)} therefore yields
+ * the shortest path that is <b>guaranteed</b> to go through the polygon, even
+ * when a shorter path around it exists.
+ */
 public class RoutingGraph {
 
-    private Graph<Node, OsmEdge> graph;
-    private Node routeStart;
-    private Node routeEnd;
+    /** Safety limit so a hopeless search can never freeze the UI for long. */
+    private static final int MAX_SETTLED_STATES = 2_000_000;
+
+    private record State(Node node, boolean crossed) {
+    }
+
+    private record QueueEntry(State state, double f) {
+    }
+
+    private final Node routeStart;
+    private final Node routeEnd;
+    private final PolygonCrossing mustCross;
+    private final Set<Way> excludedWays;
+
+    private final EastNorth startEn;
+    private final EastNorth endEn;
+    private final double mainLineLength;
 
     /**
-     * Create OSM graph for routing
+     * @param start     route start
+     * @param end       route end
+     * @param mustCross polygon the route has to pass through, or {@code null} for
+     *                  plain shortest route
      */
-    public void createGraph(DataSet ds) {
-        Logging.trace("Creating Graph...");
-        graph = new DirectedWeightedMultigraph<>(OsmEdge.class);
-        // rgDelegator = new RoutingGraphDelegator(graph);
-        // rgDelegator.setRouteType(this.routeType);
-        // iterate all ways and segments for all nodes:
-        for (Way way : ds.getWays()) {
-
-            // skip way if not suitable for routing.
-            if (way == null || way.isDeleted()
-                    || way.getNodesCount() == 0)
-                continue;
-
-            // INIT
-            Node from = null;
-            Node to = null;
-            List<Node> nodes = way.getNodes();
-            int nodesCount = nodes.size();
-
-            /*
-             * Assume node is A B C D E. The procedure should be
-             *
-             * case 1 - bidirectional ways:
-             * 1) Add vertex A B C D E
-             * 2) Link A<->B, B<->C, C<->D, D<->E as Edges
-             *
-             * case 2 - oneway reverse:
-             * 1) Add vertex A B C D E
-             * 2) Link B->A,C->B,D->C,E->D as Edges. result: A<-B<-C<-D<-E
-             *
-             * case 3 - oneway normal:
-             * 1) Add vertex A B C D E
-             * 2) Link A->B, B->C, C->D, D->E as Edges. result: A->B->C->D->E
-             *
-             *
-             */
-
-            String onewayVal = way.get("oneway"); /* get (oneway=?) tag for this way. */
-            String junctionVal = way.get("junction"); /* get (junction=?) tag for this way. */
-
-            from = nodes.get(0); /* 1st node A */
-            graph.addVertex(from); /* add vertex A */
-
-            for (int i = 1; i < nodesCount; i++) { /* loop from B until E */
-
-                to = nodes.get(i); /* 2nd node B */
-
-                if (to != null && !to.isDeleted()) {
-                    graph.addVertex(to); /* add vertex B */
-
-                    // this is where we link the vertices
-                    // if (!routingProfile.isOnewayUsed()) {
-
-                    if (onewayVal == null && "roundabout".equals(junctionVal)) {
-                        // Case (roundabout): oneway=implicit yes
-                        addEdgeNormalOneway(way, from, to);
-
-                    } else if (onewayVal == null || Arrays.asList("false", "no", "0").contains(onewayVal)) {
-                        // Case (bi-way): oneway=false OR oneway=unset OR oneway=0 OR oneway=no
-                        addEdgeBidirectional(way, from, to);
-
-                    } else if ("-1".equals(onewayVal)) {
-                        // Case (oneway reverse): oneway=-1
-                        addEdgeReverseOneway(way, from, to);
-
-                    } else if (Arrays.asList("1", "yes", "true").contains(onewayVal)) {
-                        // "Ignore oneways" is selected
-                        addEdgeBidirectional(way, from, to);
-
-                        // Case (oneway normal): oneway=yes OR 1 OR true
-                        // addEdgeNormalOneway(way, from, to);
-
-                    }
-
-                    from = to; /* we did A<->B, next loop we will do B<->C, so from=B,to=C for next loop. */
-                }
-
-            } // end of looping thru nodes
-        } // end of looping thru ways
-
-        Logging.trace("End Create Graph");
-        Logging.trace("Vertex: {0}", graph.vertexSet().size());
-        Logging.trace("Edges: {0}", graph.edgeSet().size());
+    public RoutingGraph(Node start, Node end, PolygonCrossing mustCross) {
+        this.routeStart = start;
+        this.routeEnd = end;
+        this.mustCross = mustCross;
+        this.excludedWays = mustCross == null ? Collections.emptySet()
+                : new HashSet<>(mustCross.getRelation().getMemberPrimitives(Way.class));
+        this.startEn = start.getEastNorth();
+        this.endEn = end.getEastNorth();
+        this.mainLineLength = startEn != null && endEn != null ? Math.max(startEn.distance(endEn), 1e-6) : 0;
     }
 
     /**
-     * Apply selected routing algorithm to the graph.
+     * Computes the route.
      *
-     * @param nodes
-     *                  Nodes used to calculate path.
-     * @param algorithm
-     *                  Algorithm used to compute the path,
-     *                  RoutingGraph.Algorithm.ROUTING_ALG_DIJKSTRA or
-     *                  RoutingGraph.Algorithm.ROUTING_ALG_BELLMANFORD
-     * @return new path.
+     * @return ordered list of route nodes (start ... end), or an empty list if no
+     *         route exists
      */
-    public List<OsmEdge> applyAlgorithm(DataSet ds, List<Node> nodes) {
-
-        List<OsmEdge> path = new ArrayList<>();
-        Graph<Node, OsmEdge> g;
-        double totalWeight = 0;
-
-        // final RoutingLayer layer =
-        // MainApplication.getLayerManager().getLayersOfType(RoutingLayer.class)
-        // .stream().filter(rLayer -> rLayer.getDataLayer() ==
-        // editLayer).findFirst().orElse(null);
-        // if (layer == null) {
-        // return Collections.emptyList();
-        // }
-        // RoutingModel routingModel = layer.getRoutingModel();
-
-        if (graph == null)
-            this.createGraph(ds);
-        Logging.trace("apply algorithm between nodes ");
-
-        for (Node node : nodes) {
-            Logging.trace(Long.toString(node.getId()));
+    public List<Node> findRoute() {
+        if (!routeStart.isLatLonKnown() || !routeEnd.isLatLonKnown()) {
+            return Collections.emptyList();
         }
-        Logging.trace("-----------------------------------");
+        boolean startCrossed = mustCross == null || mustCross.contains(startEn);
+        State source = new State(routeStart, startCrossed);
 
-        // Assign the graph to g
-        g = graph;
+        Map<State, Double> dist = new HashMap<>();
+        Map<State, State> prev = new HashMap<>();
+        Set<State> settled = new HashSet<>();
+        PriorityQueue<QueueEntry> queue = new PriorityQueue<>((x, y) -> Double.compare(x.f(), y.f()));
 
-        if (nodes.size() >= 2) {
-            routeStart = nodes.get(0);
-            routeEnd = nodes.get(nodes.size() - 1);
-        } else {
-            routeStart = null;
-            routeEnd = null;
-        }
+        dist.put(source, 0.0);
+        queue.add(new QueueEntry(source, heuristic(routeStart)));
 
-        Logging.trace("Using Dijkstra algorithm");
-        DijkstraShortestPath<Node, OsmEdge> routingk = null;
-
-        for (int index = 1; index < nodes.size(); ++index) {
-            routingk = new DijkstraShortestPath<>(g, nodes.get(index - 1), nodes.get(index));
-            if (routingk.getPathEdgeList() == null) {
-                Logging.trace("no path found!");
-                break;
+        while (!queue.isEmpty()) {
+            State current = queue.poll().state();
+            if (!settled.add(current)) {
+                continue; // stale queue entry
             }
-            path.addAll(routingk.getPathEdgeList());
-            totalWeight += routingk.getPathLength();
+            if (current.node() == routeEnd && current.crossed()) {
+                Logging.info("Cut path routing: settled {0} states, length {1}", settled.size(),
+                        dist.get(current));
+                return buildPath(prev, current);
+            }
+            if (settled.size() > MAX_SETTLED_STATES) {
+                Logging.warn("Cut path routing: search aborted after {0} states", settled.size());
+                return Collections.emptyList();
+            }
+
+            double currentDist = dist.get(current);
+            Node n = current.node();
+            for (Way way : n.getParentWays()) {
+                if (way.isDeleted() || way.isIncomplete() || excludedWays.contains(way)) {
+                    continue;
+                }
+                int count = way.getNodesCount();
+                for (int i = 0; i < count; i++) {
+                    if (way.getNode(i) != n) {
+                        continue;
+                    }
+                    if (i > 0) {
+                        relax(current, currentDist, way.getNode(i - 1), dist, prev, settled, queue);
+                    }
+                    if (i < count - 1) {
+                        relax(current, currentDist, way.getNode(i + 1), dist, prev, settled, queue);
+                    }
+                }
+            }
         }
-
-        Logging.trace("shortest path found: {0}\nweight: {1}", path, totalWeight);
-        return path;
+        return Collections.emptyList();
     }
 
-    @SuppressWarnings("squid:S2234")
-    private void addEdgeBidirectional(Way way, Node from, Node to) {
-        addEdge(way, from, to);
-        addEdge(way, to, from);
-    }
-
-    @SuppressWarnings("squid:S2234")
-    private void addEdgeReverseOneway(Way way, Node from, Node to) {
-        addEdge(way, to, from);
-    }
-
-    private void addEdgeNormalOneway(Way way, Node from, Node to) {
-        addEdge(way, from, to);
-    }
-
-    /**
-     * Compute weight and add edge to the graph
-     */
-    private void addEdge(Way way, Node from, Node to) {
-        if (!from.isLatLonKnown() || !to.isLatLonKnown()) {
+    private void relax(State from, double fromDist, Node to, Map<State, Double> dist, Map<State, State> prev,
+            Set<State> settled, PriorityQueue<QueueEntry> queue) {
+        Node fromNode = from.node();
+        if (to == fromNode || to.isDeleted() || !to.isLatLonKnown()) {
             return;
         }
+        boolean crossed = from.crossed()
+                || mustCross != null && mustCross.passesThrough(fromNode.getEastNorth(), to.getEastNorth());
+        State next = new State(to, crossed);
+        if (settled.contains(next)) {
+            return;
+        }
+        double d = fromDist + getWeight(fromNode, to);
+        Double old = dist.get(next);
+        if (old == null || d < old) {
+            dist.put(next, d);
+            prev.put(next, from);
+            queue.add(new QueueEntry(next, d + heuristic(to)));
+        }
+    }
 
-        OsmEdge edge = new OsmEdge(way, from, to);
-        double length = edge.getLength();
-        edge.setSpeed(12.1);
-        graph.addEdge(from, to, edge);
-        // weight = getWeight(way);
-        double weight = getWeight(way, from, to, length);
-        setWeight(edge, length);
-        Logging.trace("edge for way {0} (from node {1} to node {2}) has weight: {3}", way.getId(), from.getId(),
-                to.getId(), weight);
-        ((DirectedWeightedMultigraph<Node, OsmEdge>) graph).setEdgeWeight(edge, weight);
+    private static List<Node> buildPath(Map<State, State> prev, State last) {
+        List<Node> nodes = new ArrayList<>();
+        for (State s = last; s != null; s = prev.get(s)) {
+            nodes.add(s.node());
+        }
+        Collections.reverse(nodes);
+        return nodes;
     }
 
     /**
-     * Set the weight for the given segment depending on the highway type
-     * and the length of the segment. The higher the value, the less it is used
-     * in routing.
-     *
-     * @param osmedge
-     *                the way.
+     * A* heuristic: straight-line distance to the end. It is admissible because
+     * every edge weight is at least its great-circle length.
      */
-    private void setWeight(OsmEdge osmedge, double length) {
-
-        osmedge.setLength(length);
-        // if (this.waySpeeds.containsKey(osmedge.getWay().get("highway")))
-        // osmedge.setSpeed(this.waySpeeds.get(osmedge.getWay().get("highway")));
-
+    private double heuristic(Node n) {
+        return n.greatCircleDistance(routeEnd);
     }
 
     /**
-     * Returns the weight for the given segment depending on the highway type
-     * and the length of the segment. The higher the value, the less it is used
-     * in routing.
-     *
-     * @param way
-     *            the way.
+     * Segment length, penalized by how far the segment strays from the straight
+     * line connecting the selected nodes.
      */
-    private double getWeight(Way way, Node from, Node to, double length) {
-        // Default speed if no setting is found
-        double speed = 1;
-
-        // switch (routeType) {
-        // case SHORTEST:
-        // // Same speed for all types of ways
-        // if (this.waySpeeds.containsKey("residential"))
-        // speed = this.waySpeeds.get("residential");
-        // break;
-        // case FASTEST:
-        // // Each type of way may have a different speed
-        // if (this.waySpeeds.containsKey(way.get("highway")))
-        // speed = this.waySpeeds.get(way.get("highway"));
-        // Logging.trace("Speed={0}", speed);
-        // break;
-        // default:
-        // break;
-        // }
-        // Return the time spent to traverse the way
-        double baseWeight = length / speed;
-
-        if (routeStart == null || routeEnd == null || routeStart.equals(routeEnd)) {
+    private double getWeight(Node from, Node to) {
+        double baseWeight = from.greatCircleDistance(to);
+        if (mainLineLength == 0) {
             return baseWeight;
         }
-
-        EastNorth startEn = routeStart.getEastNorth();
-        EastNorth endEn = routeEnd.getEastNorth();
         EastNorth fromEn = from.getEastNorth();
         EastNorth toEn = to.getEastNorth();
-
-        if (startEn == null || endEn == null || fromEn == null || toEn == null) {
-            return baseWeight;
-        }
-
-        double segmentLength = Math.max(startEn.distance(endEn), 1e-6);
         EastNorth midPoint = new EastNorth((fromEn.east() + toEn.east()) / 2.0, (fromEn.north() + toEn.north()) / 2.0);
         double distanceFromMainLine = distancePointToSegment(midPoint, startEn, endEn);
 
         // Penalize detours away from the line connecting selected nodes.
-        double detourPenalty = 1.0 + (distanceFromMainLine / segmentLength);
-        return baseWeight * detourPenalty;
+        return baseWeight * (1.0 + distanceFromMainLine / mainLineLength);
     }
 
     private static double distancePointToSegment(EastNorth point, EastNorth segmentStart, EastNorth segmentEnd) {

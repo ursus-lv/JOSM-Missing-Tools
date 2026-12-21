@@ -567,7 +567,7 @@ public final class NodeWayUtils {
         return insideSelection;
     }
 
-    private static List<EastNorth> buildPointList(Iterable<Way> ways) {
+    public static List<EastNorth> buildPointList(Iterable<Way> ways) {
         ArrayList<EastNorth> points = new ArrayList<>(1000);
         for (Way way : ways) {
             for (EastNorth en : getWayPoints(way)) {

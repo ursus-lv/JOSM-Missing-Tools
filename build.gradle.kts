@@ -8,19 +8,21 @@ repositories {
 }
 
 dependencies {
-    testImplementation("org.junit.jupiter:junit-jupiter:5.9.1")
-    implementation("com.google.guava:guava:31.1-jre")
-    //implementation("org.locationtech.jts:jts-core:1.19.0")
-    //implementation("org.jgrapht:jgrapht-jdk1.5:0.7.3")
-    packIntoJar("org.jgrapht:jgrapht-core:1.0.0")
-    
-
+    testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.14.5")
 }
 
-// tasks.named<Test>("test") {
-//     // Use JUnit Platform for unit tests.
-//     useJUnitPlatform()
-// }
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(17)
+}
+
+tasks.named<Test>("test") {
+    useJUnitPlatform()
+    systemProperty("java.awt.headless", "true")
+    testLogging {
+        events("passed", "skipped", "failed")
+    }
+}
 
 tasks.runJosm {
   jvmArgs(
@@ -46,7 +48,8 @@ tasks.compileJava_testedJosm{
 josm {
   pluginName = "JOSM Missing Tools"
   debugPort = 3626
-  josmCompileVersion = "19439"
+  // Another JOSM version can be tested with: ./gradlew test -PjosmVersion=19545
+  josmCompileVersion = providers.gradleProperty("josmVersion").getOrElse("19700")
   manifest {
     author = "Maratkuls Kosojevs"
     description = "Some Missing Tools for Working with Polygons and Multipolygons Relations. 1. Cuts Multipolygons by creating parallel offset from way connecting 2 nodes outside Multipolygon.2. Unglue Polygons from ways."
@@ -55,8 +58,13 @@ josm {
     minJosmVersion = "19017"
     canLoadAtRuntime = true
     pluginDependencies.add("utilsplugin2")
-    minJavaVersion = 11
+    pluginDependencies.add("reltoolbox")
+    minJavaVersion = 21
   }
 }
 
-
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+}

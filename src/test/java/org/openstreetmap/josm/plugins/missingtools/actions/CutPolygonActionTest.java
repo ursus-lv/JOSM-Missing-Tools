@@ -1,0 +1,359 @@
+package org.openstreetmap.josm.plugins.missingtools.actions;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.File;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
+
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.CleanupMode;
+import org.junit.jupiter.api.io.TempDir;
+import org.openstreetmap.josm.actions.mapmode.ParallelWays;
+import org.openstreetmap.josm.data.UndoRedoHandler;
+import org.openstreetmap.josm.data.osm.MultipolygonBuilder;
+import org.openstreetmap.josm.data.osm.Node;
+import org.openstreetmap.josm.data.osm.OsmPrimitive;
+import org.openstreetmap.josm.data.osm.Relation;
+import org.openstreetmap.josm.data.osm.Way;
+import org.openstreetmap.josm.data.osm.WaySegment;
+import org.openstreetmap.josm.gui.MapView;
+import org.openstreetmap.josm.plugins.missingtools.TestMap;
+
+/**
+ * Runs complete cuts on a forest from (0,0) to (1000,1000). The hole, if any, is
+ * from (400,300) to (700,700) and has an extra node on its western border.
+ */
+class CutPolygonActionTest {
+
+    private static final double HALF_WIDTH = 20;
+
+    @TempDir(cleanup = CleanupMode.NEVER)
+    static File josmHome;
+
+    private TestMap map;
+    private CutPolygonAction action;
+    private Node west;
+    private Node holeBorder;
+
+    @BeforeAll
+    static void initJosm() {
+        TestMap.initJosm(josmHome);
+    }
+
+    @BeforeEach
+    void createMap() {
+        map = new TestMap();
+        west = map.node(-100, 500);
+        action = new CutPolygonAction((MapView) null);
+        action.sourceWays = new LinkedHashSet<>();
+    }
+
+    // ---- cuts ----
+
+    @Test
+    void cutThroughPolygonGivesTwoMultipolygons() {
+        forest();
+        Node east = map.node(1100, 500);
+        road(east);
+
+        cut(west, east);
+
+        List<Relation> forests = relations("landuse", "forest");
+        assertEquals(2, forests.size());
+        forests.forEach(f -> assertValid(f, 0));
+        assertNoLeftovers();
+    }
+
+    @Test
+    void cutToNodeInsideHoleOpensTheHole() {
+        Relation forest = forestWithHole("");
+        Node inHole = map.node(550, 500);
+        road(inHole);
+
+        cut(west, inHole);
+
+        assertValid(forest, 0);
+        assertNoLeftovers();
+    }
+
+    @Test
+    void cutToNodeOnBorderOfHoleOpensTheHole() {
+        Relation forest = forestWithHole("");
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        assertValid(forest, 0);
+        assertNoLeftovers();
+    }
+
+    @Test
+    void holeThatIsAMeadowBecomesItsOwnMultipolygon() {
+        Relation forest = forestWithHole("landuse=meadow name=M");
+        Set<Node> meadowBorder = Set.copyOf(holeBorder.getParentWays().get(0).getNodes());
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        assertValid(forest, 0);
+        Relation meadow = single("landuse", "meadow");
+        assertEquals(Map.of("type", "multipolygon", "landuse", "meadow", "name", "M"), meadow.getKeys());
+        assertValid(meadow, 0);
+        assertTrue(meadow.getMemberPrimitives(Way.class).stream().flatMap(w -> w.getNodes().stream())
+                .collect(Collectors.toSet()).containsAll(meadowBorder), "meadow keeps its shape");
+        assertTrue(ways("landuse", "meadow").isEmpty(), "tags are moved from the ways");
+    }
+
+    @Test
+    void fenceStaysOnTheWaysOfTheMeadow() {
+        forestWithHole("landuse=meadow barrier=fence");
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        assertNull(single("landuse", "meadow").get("barrier"));
+        assertEquals(2, ways("barrier", "fence").size());
+    }
+
+    @Test
+    void fenceAloneIsNotAnArea() {
+        Relation forest = forestWithHole("barrier=fence");
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        assertEquals(List.of(forest), relations("type", "multipolygon"));
+        assertEquals(2, ways("barrier", "fence").size());
+    }
+
+    @Test
+    void outerWayThatIsItsOwnAreaBecomesItsOwnMultipolygon() {
+        Relation forest = map.multipolygon("landuse=forest", map.rectangle("leisure=park", 0, 0, 1000, 1000),
+                hole(""));
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        assertValid(forest, 0);
+        assertValid(single("leisure", "park"), 0);
+        assertTrue(ways("leisure", "park").isEmpty());
+    }
+
+    @Test
+    void otherRelationsAreNotDamaged() {
+        Relation forest = forestWithHole("");
+        Relation lake = map.multipolygon("natural=water", holeBorder.getParentWays().get(0));
+        Relation region = map.multipolygon("place=region", map.rectangle("", -5000, -5000, 5000, 5000));
+        Relation grass = map.multipolygon("landuse=grass", map.rectangle("", -60, 400, -30, 600));
+        road(holeBorder);
+
+        cut(west, holeBorder);
+
+        for (Relation relation : List.of(forest, lake, region, grass)) {
+            assertValid(relation, 0);
+        }
+        assertEquals(1, region.getMembersCount());
+        assertEquals(1, grass.getMembersCount());
+    }
+
+    // ---- undo ----
+
+    @Test
+    void failedCutIsRolledBackCompletely() {
+        forestWithHole("landuse=meadow");
+        road(holeBorder);
+        Set<String> before = snapshot();
+
+        cut(west, holeBorder);
+        action.rollbackToCutPath();
+        assertEquals(1, undoCount(), "only the cut path is left");
+
+        action.discardUnusedCutPath();
+        assertEquals(0, undoCount());
+        assertEquals(before, snapshot());
+        assertEquals(Set.of(west, holeBorder), Set.copyOf(map.ds.getSelectedNodes()), "nodes are selected again");
+    }
+
+    @Test
+    void draggingDoesNotChangeTheMap() {
+        forest();
+        Node east = map.node(1100, 500);
+        road(east);
+        map.ds.setSelected(west, east);
+        assertTrue(action.prepareCut());
+        Set<String> before = snapshot();
+
+        drag(HALF_WIDTH);
+
+        assertEquals(before, snapshot());
+        assertEquals(1, undoCount());
+        assertTrue(CutPolygonAction.getPreviewPoints(action.pWays).size() >= 2);
+        assertTrue(CutPolygonAction.getPreviewPoints(action.pWaysMirrored).size() >= 2);
+    }
+
+    @Test
+    void zeroWidthIsRejected() {
+        forest();
+        Node east = map.node(1100, 500);
+        road(east);
+        map.ds.setSelected(west, east);
+        assertTrue(action.prepareCut());
+
+        drag(0);
+
+        assertFalse(action.commitOffsetWays());
+        assertEquals(1, undoCount());
+    }
+
+    // ---- checks on Shift+X ----
+
+    @Test
+    void exactlyTwoNodesAreNeeded() {
+        forest();
+        road(map.node(1100, 500));
+
+        assertCannotCut(west);
+    }
+
+    @Test
+    void nodeInsideThePolygonIsRejected() {
+        forest();
+        Node inForest = map.node(800, 500);
+        road(inForest);
+
+        assertCannotCut(west, inForest);
+    }
+
+    @Test
+    void polygonMustLieBetweenTheNodes() {
+        forest();
+        Node north = map.node(-100, 900);
+        map.way("highway=track", west, north);
+
+        assertCannotCut(west, north);
+    }
+
+    @Test
+    void routeThatDoublesBackIsRejected() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node junction = map.node(-50, -50);
+        map.way("highway=track", west, junction, map.node(1050, -50), east);
+        map.way("highway=track", junction, map.node(100, 100));
+
+        assertCannotCut(west, east);
+    }
+
+    // ---- helpers ----
+
+    private Relation forest() {
+        return map.multipolygon("landuse=forest", map.rectangle("", 0, 0, 1000, 1000));
+    }
+
+    private Relation forestWithHole(String holeTags) {
+        return map.multipolygon("landuse=forest", map.rectangle("", 0, 0, 1000, 1000), hole(holeTags));
+    }
+
+    private Way hole(String tags) {
+        holeBorder = map.node(400, 500);
+        return map.closedWay(tags, holeBorder, map.node(400, 300), map.node(700, 300), map.node(700, 700),
+                map.node(400, 700));
+    }
+
+    private void road(Node end) {
+        map.way("highway=track", west, map.node(200, 510), end);
+    }
+
+    private void cut(Node start, Node end) {
+        map.ds.setSelected(start, end);
+        assertTrue(action.prepareCut(), "cut can start");
+        drag(HALF_WIDTH);
+        assertTrue(action.commitOffsetWays(), "parallel ways are created");
+        assertTrue(action.performCut(), "cut is completed");
+    }
+
+    /** Does what dragging the mouse does. */
+    private void drag(double offset) {
+        action.referenceSegment = new WaySegment(action.sourceWays.iterator().next(), 0);
+        action.pWays = new ParallelWays(action.sourceWays, false, 0);
+        action.pWaysMirrored = new ParallelWays(action.sourceWays, false, 0);
+        action.currentOffset = offset;
+        action.pWays.changeOffset(offset);
+        action.pWaysMirrored.changeOffset(-offset);
+    }
+
+    private void assertCannotCut(Node... selected) {
+        map.ds.setSelected(selected);
+        Set<String> before = snapshot();
+        assertFalse(action.prepareCut());
+        assertEquals(before, snapshot());
+        assertEquals(0, undoCount());
+    }
+
+    private static void assertValid(Relation relation, int holes) {
+        assertFalse(relation.isDeleted());
+        MultipolygonBuilder builder = new MultipolygonBuilder();
+        assertNull(builder.makeFromWays(relation.getMemberPrimitives(Way.class)), () -> "geometry of " + relation);
+        assertEquals(1, builder.outerWays.size(), "outer rings");
+        assertEquals(holes, builder.innerWays.size(), "inner rings");
+    }
+
+    /** No cut path, offset ways or loose nodes may be left. */
+    private void assertNoLeftovers() {
+        for (Way way : existing(map.ds.getWays())) {
+            assertTrue(way.isTagged() || !way.getReferrers().isEmpty(), () -> "left over: " + way);
+        }
+        for (Node node : existing(map.ds.getNodes())) {
+            assertFalse(node.getReferrers().isEmpty(), () -> "left over: " + node);
+        }
+    }
+
+    private Relation single(String key, String value) {
+        List<Relation> found = relations(key, value);
+        assertEquals(1, found.size(), () -> key + "=" + value + " relations");
+        return found.get(0);
+    }
+
+    private List<Relation> relations(String key, String value) {
+        return existing(map.ds.getRelations()).stream().filter(r -> value.equals(r.get(key))).toList();
+    }
+
+    private List<Way> ways(String key, String value) {
+        return existing(map.ds.getWays()).stream().filter(w -> value.equals(w.get(key))).toList();
+    }
+
+    private static <T extends OsmPrimitive> List<T> existing(Collection<T> primitives) {
+        return primitives.stream().filter(p -> !p.isDeleted()).toList();
+    }
+
+    private static int undoCount() {
+        return UndoRedoHandler.getInstance().getUndoCommands().size();
+    }
+
+    /** Text form of everything on the map, to compare before and after. */
+    private Set<String> snapshot() {
+        Set<String> result = new TreeSet<>();
+        for (Node n : existing(map.ds.getNodes())) {
+            result.add("n" + n.getUniqueId() + n.getEastNorth() + n.getKeys());
+        }
+        for (Way w : existing(map.ds.getWays())) {
+            result.add("w" + w.getUniqueId() + w.getNodeIds() + w.getKeys());
+        }
+        for (Relation r : existing(map.ds.getRelations())) {
+            result.add("r" + r.getUniqueId() + r.getMembers().stream()
+                    .map(m -> m.getRole() + m.getUniqueId()).toList() + r.getKeys());
+        }
+        return result;
+    }
+}

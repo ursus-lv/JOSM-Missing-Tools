@@ -10,10 +10,13 @@ import java.awt.Graphics2D;
 import java.awt.Point;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseEvent;
+import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -27,12 +30,14 @@ import java.util.LinkedList;
 import java.util.Arrays;
 
 import javax.swing.JOptionPane;
+import javax.swing.SwingUtilities;
 
 import org.openstreetmap.josm.actions.mapmode.MapMode;
 import org.openstreetmap.josm.actions.mapmode.ParallelWays;
 import org.openstreetmap.josm.command.AddCommand;
 import org.openstreetmap.josm.command.ChangeCommand;
 import org.openstreetmap.josm.command.ChangeMembersCommand;
+import org.openstreetmap.josm.command.ChangePropertyCommand;
 import org.openstreetmap.josm.command.Command;
 import org.openstreetmap.josm.command.DeleteCommand;
 import org.openstreetmap.josm.command.SequenceCommand;
@@ -42,6 +47,7 @@ import org.openstreetmap.josm.data.SystemOfMeasurement;
 import org.openstreetmap.josm.data.UndoRedoHandler;
 import org.openstreetmap.josm.data.coor.EastNorth;
 import org.openstreetmap.josm.data.coor.ILatLon;
+import org.openstreetmap.josm.data.osm.BBox;
 import org.openstreetmap.josm.data.osm.DataSet;
 import org.openstreetmap.josm.data.osm.DefaultNameFormatter;
 import org.openstreetmap.josm.data.osm.MultipolygonBuilder;
@@ -68,7 +74,7 @@ import org.openstreetmap.josm.gui.layer.AbstractMapViewPaintable;
 import org.openstreetmap.josm.gui.layer.Layer;
 import org.openstreetmap.josm.gui.util.ModifierExListener;
 import org.openstreetmap.josm.plugins.missingtools.utils.NodeWayUtils;
-import org.openstreetmap.josm.plugins.missingtools.utils.OsmEdge;
+import org.openstreetmap.josm.plugins.missingtools.utils.PolygonCrossing;
 import org.openstreetmap.josm.plugins.missingtools.utils.RoutingGraph;
 
 import org.openstreetmap.josm.plugins.utilsplugin2.actions.SplitObjectAction;
@@ -118,6 +124,8 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     private static final CachingProperty<BasicStroke> REF_LINE_STROKE = new StrokeProperty(prefKey("stroke.ref-line"),
             "2 2 3").cached();
 
+    private static final BasicStroke PREVIEW_STROKE = new BasicStroke(2);
+
     // @formatter:off
     // CHECKSTYLE.OFF: SingleSpaceSeparator
     private static final CachingProperty<Double> SNAP_THRESHOLD         = new DoubleProperty(prefKey("snap-threshold-percent"), 0.70).cached();
@@ -162,10 +170,12 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     private long mousePressedTime;
     private boolean mouseHasBeenDragged;
 
-    private transient WaySegment referenceSegment;
-    private transient ParallelWays pWays;
-    private transient ParallelWays pWaysMirrored;
-    private transient Set<Way> sourceWays;
+    transient WaySegment referenceSegment;
+    transient ParallelWays pWays;
+    transient ParallelWays pWaysMirrored;
+    /** Offset of the previewed ways in projected units */
+    double currentOffset;
+    transient Set<Way> sourceWays;
     private EastNorth helperLineStart;
     private EastNorth helperLineEnd;
 
@@ -181,6 +191,9 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     long cutPathId;
     int sequenceNumber;
 
+    /** Keys that describe the line and stay on the ways, as in JOSM's "Create multipolygon" */
+    private static final Set<String> LINEAR_KEYS = Set.of("barrier", "fence_type", "source");
+
     private static final List<String> IRRELEVANT_KEYS = Arrays.asList("source", "created_by", "note");
 
     /**
@@ -189,6 +202,11 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
      * @param mapFrame Map frame
      */
     public CutPolygonAction(MapFrame mapFrame) {
+        this(mapFrame.mapView);
+    }
+
+    /** Also used by tests, which run the cut without a map view. */
+    CutPolygonAction(MapView mapView) {
         super(tr("Cut Polygon"),
                 "CutPolygon",
                 tr("Cut Polygon by parallel copies of ways"),
@@ -197,7 +215,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                         KeyEvent.VK_X, Shortcut.SHIFT),
                 ImageProvider.getCursor("normal", "parallel"));
         // setHelpId(ht("/Action/Parallel"));
-        mv = mapFrame.mapView;
+        mv = mapView;
     }
 
     @Override
@@ -219,9 +237,17 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         // Needed to update the mouse cursor if modifiers are changed when the mouse is
         // motionless
         MainApplication.getMap().keyDetector.addModifierExListener(this);
-        sourceWays = new LinkedHashSet<>(getLayerManager().getEditDataSet().getSelectedWays());
-        for (Way w : sourceWays) {
-            w.setHighlighted(true);
+        sourceWays = new LinkedHashSet<>();
+
+        // Shift+X: validate everything and build the cut path right away, so the user
+        // only has to drag (no keys held). On failure go back to Select mode.
+        if (!prepareCut()) {
+            SwingUtilities.invokeLater(() -> {
+                MapFrame map = MainApplication.getMap();
+                if (map != null && map.mapMode == this) {
+                    map.selectMapMode(map.mapModeSelect);
+                }
+            });
         }
     }
 
@@ -235,6 +261,12 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         map.statusLine.setDist(-1);
         map.keyDetector.removeModifierExListener(this);
         removeWayHighlighting(sourceWays);
+        // Leaving the mode without a completed cut: remove offset ways (mid-drag)
+        // and the unused cut path
+        if (pWays != null) {
+            rollbackToCutPath();
+        }
+        discardUnusedCutPath();
         pWays = null;
         pWaysMirrored = null;
         sourceWays = null;
@@ -248,12 +280,9 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         // translation wise)
         switch (mode) {
             case NORMAL:
-                // CHECKSTYLE.OFF: LineLength
-                return tr(
-                        "Select ways as in Select mode. Drag selected ways or a single way to create a parallel copy (Alt toggles tag preservation)");
-            // CHECKSTYLE.ON: LineLength
+                return tr("Drag the cut path to set the cut width, release the mouse button to cut");
             case DRAGGING:
-                return tr("Hold Ctrl to toggle snapping");
+                return tr("Release to cut. Hold Shift to toggle snapping");
         }
         return ""; // impossible ..
     }
@@ -335,8 +364,6 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         updateFlagsOnlyChangeableOnPress();
         updateFlagsChangeableAlways();
 
-        createCutPath();
-
         // Since the created way is left selected, we need to unselect again here
         if (pWays != null && pWays.getWays() != null) {
             getLayerManager().getEditDataSet().clearSelection(pWays.getWays());
@@ -354,174 +381,392 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
 
     }
 
-    // Cut Action
-    void createCutPath() {
+    /**
+     * Runs on Shift+X: checks that a cut can be done and creates the cut path.
+     *
+     * @return {@code true} if the cut path was created and the user can drag
+     */
+    boolean prepareCut() {
+        ds = getLayerManager().getEditDataSet();
+        if (ds == null) {
+            return false;
+        }
 
-        if (shift) {
+        // 1. exactly two nodes
+        Collection<Node> selectedNodes = ds.getSelectedNodes();
+        if (selectedNodes.size() != 2) {
+            return cannotCut(tr("Select exactly 2 nodes, each outside the multipolygon or in one of its holes (selected: {0}).",
+                    selectedNodes.size()));
+        }
+        List<Node> selectedNodesList = new ArrayList<>(selectedNodes);
+        Node startNode = selectedNodesList.get(0);
+        Node endNode = selectedNodesList.get(1);
+        if (!startNode.isLatLonKnown() || !endNode.isLatLonKnown()) {
+            return cannotCut(tr("Selected nodes are incomplete."));
+        }
 
-            ds = getLayerManager().getActiveDataSet();
-            Collection<Node> selectedNodes = ds.getSelectedNodes();
+        // 2. a complete multipolygon to cut
+        PolygonCrossing target = findPolygonToCut(startNode, endNode);
+        if (target == null) {
+            return cannotCut(tr("No complete multipolygon found between the selected nodes.\n"
+                    + "Download all relation members, or also select the multipolygon relation to cut."));
+        }
+        Relation relation = target.getRelation();
+        String relationName = relation.getDisplayName(DefaultNameFormatter.getInstance());
 
-            if (selectedNodes.size() != 2) {
-                String msg = "Please select 2 nodes to process cut";
-                new Notification(msg).setIcon(JOptionPane.INFORMATION_MESSAGE).show();
-                return;
-            }
+        // 3. relation geometry is supported (shows its own message)
+        if (!validateRelation(relation)) {
+            return false;
+        }
 
-            Node firstNode = selectedNodes.iterator().next();
+        // 4. both nodes outside the polygon, in a hole or on the border of a hole
+        if (!isValidCutEnd(target, startNode) || !isValidCutEnd(target, endNode)) {
+            return cannotCut(tr("Both selected nodes must be outside multipolygon {0} or in one of its holes.",
+                    relationName));
+        }
 
-            List<Node> selectedNodesList = new ArrayList<>(selectedNodes);
-            RoutingGraph oRoutingGraph = new RoutingGraph();
-            List<OsmEdge> osmEdgeList = oRoutingGraph.applyAlgorithm(ds, selectedNodesList);
+        // 5. a usable route through the polygon
+        List<Node> routeNodes = new RoutingGraph(startNode, endNode, target).findRoute();
+        if (routeNodes.size() < 2) {
+            return cannotCut(tr("No route through multipolygon {0} found between the selected nodes.\n"
+                    + "Both nodes must be connected by ways that pass through the polygon.", relationName));
+        }
+        if (new HashSet<>(routeNodes).size() != routeNodes.size()) {
+            // Path enters the polygon and comes back the same way, offset ways would be
+            // degenerate
+            return cannotCut(tr("Route through the multipolygon doubles back on itself.\n"
+                    + "Select other nodes on opposite sides of the polygon."));
+        }
 
-            List<Node> routeNodes = new ArrayList<>();
-            routeNodes.add(firstNode);
+        // A node on the border of a hole: continue the path into the hole, the offset
+        // ways have to cross the inner ring
+        List<Node> addedNodes = new ArrayList<>();
+        if (!extendIntoHole(target, routeNodes, addedNodes)) {
+            return cannotCut(tr("The route does not continue into the hole at the selected inner ring node.\n"
+                    + "Select a node inside the hole instead."));
+        }
 
-            for (OsmEdge edge : osmEdgeList) {
-                Node toNode = edge.getTo();
-                if (!routeNodes.contains(toNode)) {
-                    routeNodes.add(toNode);
+        // Only the target relation and relations created by the cut may be modified
+        relationsToKeep = new HashSet<>(ds.getRelations());
+        relationsToKeep.remove(relation);
+
+        createCutPath(routeNodes, addedNodes);
+        cutEndNodes = selectedNodesList;
+        new Notification(tr("Cut path ready. Drag it to set the cut width, release the mouse button to cut."))
+                .setIcon(JOptionPane.INFORMATION_MESSAGE).show();
+        return true;
+    }
+
+    /** A cut may start/end outside the polygon, in a hole or on the border of a hole. */
+    private boolean isValidCutEnd(PolygonCrossing polygon, Node node) {
+        return polygon.isOnInnerRing(node)
+                || checkIfNodesOutsideMultipolygon(polygon.getRelation(), Collections.singletonList(node));
+    }
+
+    /**
+     * Extends route ends which lie on an inner ring into the hole.
+     *
+     * @param route      route nodes, modified
+     * @param addedNodes receives the new nodes
+     * @return {@code false} if an end could not be extended
+     */
+    private static boolean extendIntoHole(PolygonCrossing polygon, List<Node> route, List<Node> addedNodes) {
+        for (int end = 0; end < 2; end++) {
+            Node last = route.get(route.size() - 1);
+            if (polygon.isOnInnerRing(last)) {
+                EastNorth point = polygon.extendIntoHole(route.get(route.size() - 2).getEastNorth(), last);
+                if (point == null) {
+                    return false;
                 }
+                Node node = new Node(point);
+                route.add(node);
+                addedNodes.add(node);
             }
+            // second pass handles the other end, and restores the order
+            Collections.reverse(route);
+        }
+        return true;
+    }
 
+    private static boolean cannotCut(String reason) {
+        new Notification(tr("Cannot start Polygon Cut:") + "\n" + reason)
+                .setIcon(JOptionPane.WARNING_MESSAGE).setDuration(Notification.TIME_LONG).show();
+        return false;
+    }
+
+    private void createCutPath(List<Node> routeNodes, List<Node> addedNodes) {
+        {
             Way cutPathWay = new Way();
             cutPathWay.setNodes(routeNodes);
 
             List<Command> commands = new ArrayList<>();
+            for (Node node : addedNodes) {
+                commands.add(new AddCommand(ds, node));
+            }
             commands.add(new AddCommand(ds, cutPathWay));
 
             List<OsmPrimitive> newSelection = new ArrayList<>();
             newSelection.add(cutPathWay);
 
+            // A new route replaces a previous cut path that was never used
+            discardUnusedCutPath();
+
             sequenceNumber = 1;
 
+            markerBeforeCutPath = lastUndoCommand();
             UndoRedoHandler.getInstance().add(new SequenceCommand(
-                    tr("Polygon Cut: " + (sequenceNumber++) + ". Create (route) Cut Path"), commands));
+                    tr("Polygon Cut: {0}. Create (route) Cut Path", sequenceNumber++), commands));
+            cutPathCommand = lastUndoCommand();
             ds.setSelected(newSelection);
 
             cutPathId = cutPathWay.getUniqueId();
+            sourceWays.clear();
+            addSourceWay(cutPathWay);
 
         }
     }
 
-    private void performCut() {
+    /**
+     * Picks the multipolygon the cut path must pass through.
+     * <ol>
+     * <li>A selected multipolygon relation, if any.</li>
+     * <li>Otherwise the complete multipolygon that the straight line between the
+     * two nodes passes through the most.</li>
+     * </ol>
+     *
+     * @return polygon helper, or {@code null} if none found (plain shortest route
+     *         is used then)
+     */
+    private PolygonCrossing findPolygonToCut(Node start, Node end) {
+        for (Relation r : ds.getSelectedRelations()) {
+            if (r.isMultipolygon()) {
+                PolygonCrossing pc = PolygonCrossing.of(r);
+                if (pc != null) {
+                    return pc;
+                }
+            }
+        }
+
+        EastNorth a = start.getEastNorth();
+        EastNorth b = end.getEastNorth();
+        if (a == null || b == null) {
+            return null;
+        }
+
+        // Only relations whose bbox touches the straight line's bbox can be crossed by
+        // it; avoids building geometry for every multipolygon in the data set
+        BBox lineBox = new BBox(start);
+        lineBox.add(end);
+
+        PolygonCrossing best = null;
+        double bestLength = 0;
+        // Crossed, but a node lies inside it. Only returned to explain the problem.
+        PolygonCrossing unusable = null;
+        for (Relation r : ds.searchRelations(lineBox)) {
+            if (r.isDeleted() || !"multipolygon".equals(r.get("type")) || r.hasIncompleteMembers()) {
+                continue;
+            }
+            PolygonCrossing pc = PolygonCrossing.of(r);
+            if (pc == null) {
+                continue;
+            }
+            double inside = pc.insideLength(a, b);
+            if (inside > 0 && !(isValidCutEnd(pc, start) && isValidCutEnd(pc, end))) {
+                unusable = pc;
+                continue;
+            }
+            if (inside > bestLength) {
+                bestLength = inside;
+                best = pc;
+            }
+        }
+        if (best != null) {
+            Logging.info("Cut path will be routed through relation " + best.getRelation().getUniqueId());
+        }
+        return best != null ? best : unusable;
+    }
+
+    /**
+     * Cuts the polygon with the two committed offset ways.
+     * <p>
+     * This method does not clean up on failure: the caller rolls the undo stack
+     * back to the state before the offset ways were created.
+     *
+     * @return {@code true} if the cut was completed
+     */
+    boolean performCut() {
         Logging.info("Cut started");
 
-        if (shift && pWays != null) {
+        List<Way> offsetWays = Arrays.asList(pWays.getWays().get(0), pWaysMirrored.getWays().get(0));
 
-            List<Way> offsetWays = new ArrayList<>();
-            offsetWays.addAll(pWays.getWays());
-            offsetWays.addAll(pWaysMirrored.getWays());
+        // 1. find relation/polygon
+        Relation relation = getCrossingRelation(offsetWays);
+        if (relation == null) {
+            Logging.info("Error: No crossing completed Relation can be found");
+            JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                    "You are probably trying to cut incomplete polygon. Please check if all related relation members are downloaded.\nAlso check that intersecting way does not cross polygon shape more than 2 times.");
+            return false;
+        }
+        if (!validateRelation(relation)) {
+            return false;
+        }
 
-            // 1. find relation/polygon
+        Logging.info("Valid Relation found: " + relation.getUniqueId());
 
-            Relation relation = getCrossingRelation(offsetWays);
+        ringTwoCrossingWays = new ArrayList<>();
+        intersectionNodes = new ArrayList<>();
+        createdWays = new ArrayList<>();
+
+        Logging.info("Cut with first Offset line");
+        if (!tryToCutRelationWithWayV2(relation, offsetWays.get(0))) {
+            return false;
+        }
+
+        if (ringTwoCrossingWays.isEmpty()) {
+            relation = getCrossingRelation(Collections.singletonList(offsetWays.get(1)));
             if (relation == null) {
-                Logging.info("Error: No crossing completed Relation can be found");
-
-                revertOffsetWays(offsetWays);
-
                 JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
-                        "You are probably trying to cut incomplete polygon. Please check if all related relation members are downloaded.\nAlso check that intersecting way does not cross polygon shape more than 2 times.");
+                        tr("Second offset way does not fully cross any complete multipolygon."));
+                return false;
+            }
+            Logging.info("Processing new relation: " + relation.getUniqueId());
+        } else {
+            Logging.info("Continue processing relation: " + relation.getUniqueId());
+        }
+        if (!tryToCutRelationWithWayV2(relation, offsetWays.get(1))) {
+            return false;
+        }
 
-            } else if (!validateRelation(relation)) {
+        if (!ringTwoCrossingWays.isEmpty()) {
+            Logging.info("Rebuilding Relation, getting Ring ways (holes) for deletion");
 
-                revertOffsetWays(offsetWays);
+            List<Way> waysForDeletion = splitRingsAndGetWaysForDeletionV2(relation);
+            if (waysForDeletion == null || !reconstructRelation(relation, waysForDeletion)) {
+                return false;
+            }
 
-            } else {
+            // Delete initial route path
+            Command cmd = DeleteCommand.delete(Collections.singletonList(referenceSegment.getWay()), true,
+                    false);
+            UndoRedoHandler.getInstance().add(new SequenceCommand(
+                    tr("{0}. Delete (route) Cut Path", sequenceNumber++), cmd));
 
-                Logging.info("Valid Relation found: " + relation.getUniqueId());
+        } else {
+            // delete relation (after Simple cut)
+            if (sourceWays == null) {
+                Logging.info("Error: No source ways found");
+                return false;
+            }
 
-                ringTwoCrossingWays = new ArrayList<>();
-                intersectionNodes = new ArrayList<>();
-                createdWays = new ArrayList<>();
+            relation = getCrossingRelation(new ArrayList<>(sourceWays));
+            if (relation == null) {
+                Logging.info("Error: No relation found");
+                return false;
+            }
+            Logging.info("Delete unneeded relation: " + relation.getUniqueId());
 
-                Logging.info("Cut with first Offset line");
-                boolean cutCompleted = tryToCutRelationWithWayV2(relation, offsetWays.get(0));
+            Collection<OsmPrimitive> relationWithMembersToDelete = new ArrayList<>();
+            relationWithMembersToDelete.add(relation);
 
-                if (cutCompleted && ringTwoCrossingWays.size() == 0) {
-                    List<Way> tmpOffsetWays = new ArrayList<>();
-                    tmpOffsetWays.add(offsetWays.get(1));
-                    relation = getCrossingRelation(tmpOffsetWays);
-                    Logging.info("Processing new relation: " + relation.getUniqueId());
-                    cutCompleted = tryToCutRelationWithWayV2(relation, offsetWays.get(1));
-                } else if (cutCompleted) {
-                    Logging.info("Continue processing relation: " + relation.getUniqueId());
-                    cutCompleted = tryToCutRelationWithWayV2(relation, offsetWays.get(1));
-                }
-
-                if (!cutCompleted)
-                    return;
-
-                if (ringTwoCrossingWays.size() > 0) {
-                    Logging.info("Rebuilding Relation, getting Ring ways (holes) for deletion");
-
-                    // Rebuild Relation
-                    List<Way> waysForDeletion = splitRingsAndGetWaysForDeletionV2(relation);
-                    reconstructRelation(relation, waysForDeletion);
-
-                    // Delete initial route path
-                    // referenceSegment
-                    Command cmd = DeleteCommand.delete(Collections.singletonList(referenceSegment.getWay()), true,
-                            false);
-                    UndoRedoHandler.getInstance().add(new SequenceCommand(
-                            tr("9. Delete (route) Cut Path"), cmd));
-
-                } else {
-                    // sourceWays
-                    // delete relation (after Simple cut)
-
-                    if (sourceWays == null) {
-                        Logging.info("Error: No source ways found");
-                        return;
-                    }
-
-                    relation = getCrossingRelation(new ArrayList<>(sourceWays));
-                    if (relation == null) {
-                        Logging.info("Error: No relation found");
-                        return;
-                    }
-                    Logging.info("Delete unneeded relation: " + relation.getUniqueId());
-
-                    Collection<OsmPrimitive> relationWithMembersToDelete = new ArrayList<>();
-                    relationWithMembersToDelete.add(relation);
-
-                    for (Way way : relation.getMemberPrimitives(Way.class)) {
-                        Set<Relation> parentRelations = OsmPrimitive.getParentRelations(Collections.singleton(way));
-                        if (parentRelations.size() == 1) {
-                            relationWithMembersToDelete.add(way);
-                        }
-                    }
-
-                    // Delete referenceSegment
-                    relationWithMembersToDelete.add(referenceSegment.getWay());
-
-                    Command cmd = DeleteCommand.delete(relationWithMembersToDelete, true, false);
-                    UndoRedoHandler.getInstance().add(cmd);
-
+            for (Way way : relation.getMemberPrimitives(Way.class)) {
+                Set<Relation> parentRelations = OsmPrimitive.getParentRelations(Collections.singleton(way));
+                if (parentRelations.size() == 1) {
+                    relationWithMembersToDelete.add(way);
                 }
             }
 
-            // Switch mode to SelectAction
-            MapFrame map = MainApplication.getMap();
-            map.selectMapMode(map.mapModeSelect);
+            // Delete referenceSegment
+            relationWithMembersToDelete.add(referenceSegment.getWay());
 
+            Command cmd = DeleteCommand.delete(relationWithMembersToDelete, true, false);
+            if (cmd != null) {
+                UndoRedoHandler.getInstance().add(cmd);
+            }
         }
-
+        return true;
     }
 
-    private void revertOffsetWays(List<Way> offsetWays) {
+    // ---------------------------------------------------------------------
+    // Undo-stack transaction handling
+    //
+    // A cut consists of many separate commands (cut path, offset ways,
+    // intersection nodes, splits, relation changes). If the cut is not
+    // completed, everything we added must disappear again. We remember the last
+    // undo command before each stage and undo back to it.
+    // ---------------------------------------------------------------------
+
+    /** Upper bound for rollback, a cut never adds this many commands. */
+    private static final int MAX_ROLLBACK_STEPS = 200;
+
+    /** Last undo command before the cut path was created ({@code null} = empty stack). */
+    private Command markerBeforeCutPath;
+    /** The command that created the cut path; also the marker before the offset ways. */
+    private Command cutPathCommand;
+
+    /** The two nodes the user selected for the current cut path. */
+    private List<Node> cutEndNodes;
+    /** Relations that existed before the cut, without the one being cut. Never modified. */
+    private Set<Relation> relationsToKeep = Collections.emptySet();
+
+    private static Command lastUndoCommand() {
+        UndoRedoHandler h = UndoRedoHandler.getInstance();
+        return h.hasUndoCommands() ? h.getLastCommand() : null;
+    }
+
+    /**
+     * Undoes commands until {@code marker} is the last command on the undo stack.
+     * Does nothing if the marker is no longer on the stack (e.g. the user already
+     * undid it), so we never undo the user's own edits.
+     */
+    private static void rollbackTo(Command marker) {
+        UndoRedoHandler h = UndoRedoHandler.getInstance();
+        if (marker != null && !h.getUndoCommands().contains(marker)) {
+            Logging.warn("Cut Polygon: rollback marker not on undo stack, nothing reverted");
+            return;
+        }
+        int steps = 0;
+        while (h.hasUndoCommands() && h.getLastCommand() != marker && steps < MAX_ROLLBACK_STEPS) {
+            h.undo();
+            steps++;
+        }
+        Logging.info("Cut Polygon: rolled back {0} command(s)", steps);
+    }
+
+    /** Removes offset ways and everything a failed cut created, keeps the cut path. */
+    void rollbackToCutPath() {
         pWays = null;
         pWaysMirrored = null;
+        if (cutPathCommand == null) {
+            return;
+        }
+        rollbackTo(cutPathCommand);
+        // Re-select the cut path so the user can retry the drag
+        if (ds != null) {
+            ds.setSelected(cutPathCommand.getParticipatingPrimitives().stream()
+                    .filter(p -> p instanceof Way && !p.isDeleted()).toList());
+        }
+    }
 
-        Way refWay = referenceSegment.getWay();
+    /**
+     * Removes a cut path that was never used for a completed cut, but only when it
+     * is still the last command (we don't undo unrelated user edits).
+     */
+    void discardUnusedCutPath() {
+        if (cutPathCommand != null && lastUndoCommand() == cutPathCommand) {
+            rollbackTo(markerBeforeCutPath);
+            // Select the two nodes again, so Shift+X can simply be repeated
+            if (ds != null && cutEndNodes != null) {
+                ds.setSelected(cutEndNodes.stream().filter(n -> n.getDataSet() == ds && !n.isDeleted()).toList());
+            }
+        }
+        clearCutState();
+    }
 
-        offsetWays.add(refWay);
-
-        Command cmd = DeleteCommand.delete(offsetWays, true, false);
-        UndoRedoHandler.getInstance().add(cmd);
-
-        mv.removeTemporaryLayer(temporaryLayer);
+    private void clearCutState() {
+        markerBeforeCutPath = null;
+        cutPathCommand = null;
+        cutPathId = 0;
+        cutEndNodes = null;
     }
 
     private boolean validateRelation(Relation relation) {
@@ -547,10 +792,16 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
 
     }
 
-    void reconstructRelation(Relation relation, List<Way> waysForDeletion) {
+    boolean reconstructRelation(Relation relation, List<Way> waysForDeletion) {
 
         Collection<OsmPrimitive> waysToDelete = new ArrayList<>();
-        waysToDelete.addAll(waysForDeletion);
+        for (Way way : waysForDeletion) {
+            // Ways shared with other relations (e.g. a lake filling the hole) or with tags
+            // of their own are only removed from this relation, not deleted
+            if (!way.isTagged() && OsmPrimitive.getParentRelations(Collections.singleton(way)).size() <= 1) {
+                waysToDelete.add(way);
+            }
+        }
 
         // delete ways
         if (!waysToDelete.isEmpty()) {
@@ -562,26 +813,26 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
 
         Collection<Way> relationMemberWays = new ArrayList<>(relation.getMemberPrimitives(Way.class));
 
+        relationMemberWays.removeAll(waysForDeletion);
         relationMemberWays.addAll(createdWays);
 
-        createRelation(relation, relationMemberWays);
-
+        return createRelation(relation, relationMemberWays);
     }
 
-    void createRelation(Relation r, Collection<Way> relationMemberWays) {
+    boolean createRelation(Relation r, Collection<Way> relationMemberWays) {
         // reltoolbox ReconstructPolygonAction
         MultipolygonBuilder mpc = new MultipolygonBuilder();
         String error = mpc.makeFromWays(relationMemberWays);
 
         if (error != null) {
             JOptionPane.showMessageDialog(MainApplication.getMainFrame(), error);
-            return;
+            return false;
         }
 
         List<Command> commands = new ArrayList<>();
         Command relationDeleteCommand = DeleteCommand.delete(Collections.singleton(r), true, true);
         if (relationDeleteCommand == null)
-            return;
+            return false;
 
         for (JoinedPolygon outerRing : mpc.outerWays) {
 
@@ -622,7 +873,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                 .getParticipatingPrimitives();
         newSelection.removeIf(p -> p.isDeleted());
         ds.setSelected(newSelection);
-
+        return true;
     }
 
     List<JoinedPolygon> getParentRingsForWays(Relation relation, List<Way> ways) {
@@ -765,7 +1016,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         Way ringTwoCrossingWay = null;
 
         // Check ways that intersects with selected Way
-        NodeWayUtils.addWaysIntersectingWays(getLayerManager().getActiveDataSet().getWays(),
+        NodeWayUtils.addWaysIntersectingWays(waysNear(Collections.singletonList(offsetWay)),
                 Collections.singletonList(offsetWay), intersectedWaysWithOffsetLine);
 
         List<Way> outerCrossingWays = getRelationIntersectedMemberWayWithRole(relation, intersectedWaysWithOffsetLine,
@@ -795,8 +1046,11 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             ringOneCrossingWay = getMemberOfRing(innerRings.get(0), innerCrossingWays.get(0));
             ringTwoCrossingWay = getMemberOfRing(innerRings.get(1), innerCrossingWays.get(1));
         } else {
-            // error
-            Logging.info("Error finding proper Rings");
+            Logging.info("Error finding proper Rings: outer " + outerRings.size() + ", inner " + innerRings.size());
+            JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                    tr("Offset way crosses an unsupported combination of rings (outer: {0}, inner: {1}).",
+                            outerRings.size(), innerRings.size()));
+            return false;
         }
 
         /// 2 check start/end point outside outer polygon
@@ -894,26 +1148,22 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
     private boolean checkIfNodesOutsideMultipolygon(Relation relation, List<Node> endNodes) {
         // Check if created Offset ways start and end points a within relation
         // multipolygon
-        boolean nodesOutside = true;
-        System.out.println("Checking if Nodes are outside polygon");
-        Collection<OsmPrimitive> primitivesInsideMultipolygon = NodeWayUtils
-                .selectAllInside(Collections.singletonList(relation), this.ds, false);
-        for (OsmPrimitive osmPrimitiveInside : primitivesInsideMultipolygon) {
-            if (osmPrimitiveInside instanceof Node && nodesOutside) {
-
-                Node nodeInside = (Node) osmPrimitiveInside;
-                for (Node endNode : endNodes) {
-                    if (nodeInside.getUniqueId() == endNode.getUniqueId()) {
-                        System.out.println("Node is inside polygon: " + endNode.getUniqueId());
-                        nodesOutside = false;
-                        break;
-                    }
-                }
+        // Test only the end nodes instead of collecting every node inside the polygon
+        BBox relationBox = relation.getBBox();
+        List<EastNorth> polygonPoints = null;
+        for (Node endNode : endNodes) {
+            if (!relationBox.bounds(endNode.getBBox())) {
+                continue; // cannot be inside
             }
-            if (!nodesOutside)
-                break;
+            if (polygonPoints == null) {
+                polygonPoints = NodeWayUtils.buildPointList(relation.getMemberPrimitives(Way.class));
+            }
+            if (NodeWayUtils.isPointInsidePolygon(endNode.getEastNorth(), polygonPoints)) {
+                Logging.info("Node is inside polygon: " + endNode.getUniqueId());
+                return false;
+            }
         }
-        return nodesOutside;
+        return true;
     }
 
     List<JoinedPolygon> buildMultipolygonAndGetRings(Relation relation) {
@@ -925,7 +1175,7 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
 
         if (error != null) {
             JOptionPane.showMessageDialog(MainApplication.getMainFrame(), error);
-            return null;
+            return checkRings;
         }
 
         checkRings.addAll(multipolygon.outerWays);
@@ -948,80 +1198,142 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         Logging.info("Find Rings containing intersection Nodes and split them");
         for (JoinedPolygon ring : checkRings) {
 
-            List<Node> ringIntersectionNodes = new ArrayList<>();
-            List<Way> splitWays = new ArrayList<>();
-
+            // LinkedHashSet: the first/last node of a closed way must not count twice
+            Set<Node> ringNodeSet = new LinkedHashSet<>();
             for (Way ringWay : ring.ways) {
                 for (Node ringNode : ringWay.getNodes()) {
                     if (intersectionNodes.contains(ringNode)) {
-                        ringIntersectionNodes.add(ringNode);
-                        if (!splitWays.contains(ringWay)) {
-                            splitWays.add(ringWay);
-                        }
+                        ringNodeSet.add(ringNode);
+                    }
+                }
+            }
+            List<Node> ringIntersectionNodes = new ArrayList<>(ringNodeSet);
+
+            if (ringIntersectionNodes.isEmpty()) {
+                continue;
+            }
+            if (ringIntersectionNodes.size() != 2) {
+                Logging.info("Error: Offset lines intersect ring in " + ringIntersectionNodes.size() + " points");
+                getLayerManager().getEditDataSet().setSelected(ringIntersectionNodes);
+                JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                        "One of the Offset Lines intersects Ring in multiple points.");
+                return null;
+            }
+
+            // Split every ring member at the intersection nodes it contains. The two
+            // nodes may lie on the same member or on two different members.
+            Logging.info("Split Ring to get 'hole'");
+            List<Command> splitRingCommands = new LinkedList<>();
+            List<OsmPrimitive> splitSelection = new ArrayList<>();
+            // Pieces of closed ways that are areas of their own, with the tags of the area
+            Map<List<Way>, Map<String, String>> splitAreas = new LinkedHashMap<>();
+            for (Way ringWay : ring.ways) {
+                List<Node> nodesOnWay = new ArrayList<>();
+                for (Node n : ringIntersectionNodes) {
+                    if (ringWay.containsNode(n)) {
+                        nodesOnWay.add(n);
+                    }
+                }
+                if (nodesOnWay.isEmpty()) {
+                    continue;
+                }
+                List<List<Node>> wayChunks = SplitWayCommand.buildSplitChunks(ringWay, nodesOnWay);
+                if (wayChunks == null || wayChunks.size() < 2) {
+                    continue; // node is already an end node of this member, no split needed
+                }
+                Map<String, String> areaTags = getOwnAreaTags(relation, ringWay);
+                SplitWayCommand result = SplitWayCommand.splitWay(ringWay, wayChunks, Collections.emptyList());
+                splitRingCommands.add(result);
+                if (!areaTags.isEmpty()) {
+                    List<Way> pieces = new ArrayList<>(result.getNewWays());
+                    pieces.add(result.getOriginalWay());
+                    splitAreas.put(pieces, areaTags);
+                }
+                for (Object p : result.getNewSelection()) {
+                    if (p instanceof OsmPrimitive osm) {
+                        splitSelection.add(osm);
                     }
                 }
             }
 
-            // split
-            Logging.info("Split Ring to get 'hole'");
-            if (ringIntersectionNodes.size() == 2 && splitWays.size() == 1) {
-
-                // simple split
-                List<List<Node>> wayChunks = SplitWayCommand.buildSplitChunks(splitWays.get(0),
-                        ringIntersectionNodes);
-
-                SplitWayCommand result = SplitWayCommand.splitWay(splitWays.get(0),
-                        wayChunks, Collections.emptyList());
-                List<Command> splitRingCommands = new LinkedList<>();
-                splitRingCommands.add(result);
-
-                if (!splitRingCommands.isEmpty()) {
-                    UndoRedoHandler.getInstance()
-                            .add(new SequenceCommand(
-                                    tr("" + (sequenceNumber++)
-                                            + ". Split 1st Ring to make 'hole' for merging with 2nd Ring"),
-                                    splitRingCommands));
-                    getLayerManager().getEditDataSet().setSelected(result.getNewSelection());
-                }
-
-                if (ring1IntersectionNodes == null) {
-                    ring1IntersectionNodes = ringIntersectionNodes;
-                } else {
-                    ring2IntersectionNodes = ringIntersectionNodes;
-                }
-
-            } else if (ringIntersectionNodes.size() > 2) {
-                Logging.info("Error: One of the Offset Lines intersects Ring in multiple points");
-
-                if (!ringIntersectionNodes.isEmpty()) {
-                    getLayerManager().getEditDataSet().setSelected(ringIntersectionNodes);
-                }
-
-                JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
-                        "One of the Offset Lines intersects Ring in multiple points.");
+            if (!splitRingCommands.isEmpty()) {
+                UndoRedoHandler.getInstance()
+                        .add(new SequenceCommand(
+                                tr("{0}. Split Ring to make ''hole'' for merging with 2nd Ring", sequenceNumber++),
+                                splitRingCommands));
+                getLayerManager().getEditDataSet().setSelected(splitSelection);
             }
+            splitAreas.forEach(this::convertToMultipolygon);
 
+            if (ring1IntersectionNodes == null) {
+                ring1IntersectionNodes = ringIntersectionNodes;
+            } else {
+                ring2IntersectionNodes = ringIntersectionNodes;
+            }
         }
 
         Logging.info("Rebuild Polygon to fetch actual Ways after splitting");
         // reconstruct multipolygon to find Ways for deletion after Split
         checkRings = buildMultipolygonAndGetRings(relation);
 
-        Logging.info("Getting hole for Ring 1");
-        if (ring1IntersectionNodes != null && ring1IntersectionNodes.size() == 2) {
-            ringDeletionWays.addAll(getRingWaysForDeletion(checkRings, ring1IntersectionNodes));
-        } else {
-            Logging.info("Error: Problems with Split Nodes for Ring 1");
+        // Both rings must get a 'hole', otherwise the rebuilt relation is invalid
+        List<List<Node>> ringsNodes = Arrays.asList(ring1IntersectionNodes, ring2IntersectionNodes);
+        for (int i = 0; i < ringsNodes.size(); i++) {
+            Logging.info("Getting hole for Ring " + (i + 1));
+            List<Way> hole = ringsNodes.get(i) == null ? Collections.emptyList()
+                    : getRingWaysForDeletion(checkRings, ringsNodes.get(i));
+            if (hole.isEmpty()) {
+                Logging.info("Error: Problems with Split Nodes for Ring " + (i + 1));
+                JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                        tr("Could not find the part of ring {0} to remove for merging.", i + 1));
+                return null;
+            }
+            ringDeletionWays.addAll(hole);
         }
-
-        Logging.info("Getting hole for Ring 2");
-        if (ring2IntersectionNodes != null && ring2IntersectionNodes.size() == 2) {
-            ringDeletionWays.addAll(getRingWaysForDeletion(checkRings, ring2IntersectionNodes));
-        } else {
-            Logging.info("Error: Problems with Split Nodes for Ring 2");
-        }
-
         return ringDeletionWays;
+    }
+
+    /**
+     * Returns the tags that make a closed ring way an area of its own, e.g. a
+     * landuse=meadow filling the hole of a forest.
+     *
+     * @return the tags to move to a multipolygon, empty if the way is not an area
+     *         or only repeats the tags of the relation it is an outer way of
+     */
+    private static Map<String, String> getOwnAreaTags(Relation relation, Way way) {
+        if (!way.isClosed() || !way.hasAreaTags()) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> tags = new LinkedHashMap<>(way.getKeys());
+        tags.keySet().removeAll(LINEAR_KEYS);
+
+        boolean isInner = relation.getMembers().stream()
+                .anyMatch(m -> m.getMember() == way && "inner".equals(m.getRole()));
+        if (!isInner && relation.getKeys().entrySet().containsAll(tags.entrySet())) {
+            return Collections.emptyMap();
+        }
+        return tags;
+    }
+
+    /**
+     * A closed way with area tags is no longer an area once it is split. Creates a
+     * multipolygon from its pieces and moves the area tags there.
+     */
+    private void convertToMultipolygon(List<Way> pieces, Map<String, String> areaTags) {
+        Relation area = new Relation();
+        area.setKeys(areaTags);
+        area.put("type", "multipolygon");
+        for (Way piece : pieces) {
+            area.addMember(new RelationMember("outer", piece));
+        }
+
+        Map<String, String> removedTags = new HashMap<>();
+        areaTags.keySet().forEach(key -> removedTags.put(key, null));
+
+        UndoRedoHandler.getInstance().add(new SequenceCommand(
+                tr("{0}. Convert split area to multipolygon", sequenceNumber++),
+                new ChangePropertyCommand(ds, pieces, removedTags),
+                new AddCommand(ds, area)));
     }
 
     List<Way> getRingWaysForDeletion(List<JoinedPolygon> checkRings, List<Node> ringIntersectionNodes) {
@@ -1037,11 +1349,14 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         }
 
         if (foundRing == null)
-            return null;
+            return ringDeletionWays;
 
-        // NOTE There was issue calculating length, seems to be fixed
-        Pair<double[], Way[][]> checkedDistances = calculateDistancesBetweenWaysInClosedWay(foundRing.ways,
+        Pair<double[], Way[][]> checkedDistances = calculateDistancesBetweenWaysInClosedWay(foundRing,
                 ringIntersectionNodes.get(0), ringIntersectionNodes.get(1));
+        if (checkedDistances == null) {
+            Logging.warn("Could not split ring between intersection nodes");
+            return ringDeletionWays;
+        }
 
         if (checkedDistances.a[0] < checkedDistances.a[1]) {
             ringDeletionWays = Arrays.asList(checkedDistances.b[0]);
@@ -1053,57 +1368,53 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
 
     }
 
-    public Pair<double[], Way[][]> calculateDistancesBetweenWaysInClosedWay(List<Way> ways, Node node1, Node node2) {
-        Way[][] waysArray = new Way[2][];
-        double[] distances = new double[2];
+    /**
+     * Splits a ring (already split at node1 and node2) into the two sides
+     * between those nodes and measures each side.
+     * <p>
+     * Ring members may be traversed against their own direction, so the
+     * {@link JoinedPolygon#reversed} flags are used to get the real start/end of
+     * each member in ring order.
+     *
+     * @return lengths and ways of side node1&rarr;node2 (index 0) and side
+     *         node2&rarr;node1 (index 1), or {@code null} if the ring is not split
+     *         at both nodes
+     */
+    public Pair<double[], Way[][]> calculateDistancesBetweenWaysInClosedWay(JoinedPolygon ring, Node node1,
+            Node node2) {
+        List<Way> ways = ring.ways;
+        int size = ways.size();
 
         int index1 = -1;
         int index2 = -1;
-        for (int i = 0; i < ways.size(); i++) {
-            Way way = ways.get(i);
-            if (way.firstNode() == node1) {
+        for (int i = 0; i < size; i++) {
+            Node first = ring.reversed.get(i) ? ways.get(i).lastNode() : ways.get(i).firstNode();
+            if (first == node1) {
                 index1 = i;
             }
-            if (way.firstNode() == node2) {
+            if (first == node2) {
                 index2 = i;
             }
         }
-
-        // Iterate over the ways in the Ring in both directions, calculating
-        // distances until reaching the target nodes
-        for (int direction = 0; direction < 2; direction++) {
-            int currentIndex = direction == 0 ? index1 : index2;
-            int targetIndex = direction == 0 ? index2 : index1;
-            double totalDistance = 0.0;
-            List<Way> waysTraversed = new ArrayList<>();
-
-            // Traverse the closed way in the specified direction
-            while (currentIndex != targetIndex) {
-                Way currentWay = ways.get(currentIndex);
-                waysTraversed.add(currentWay); // Collect the current way
-
-                // Fix???
-                if (currentWay.lastNode() == node1 || currentWay.lastNode() == node2) {
-                    currentIndex = targetIndex;
-                } else {
-                    currentIndex = (currentIndex + 1) % ways.size();
-                }
-
-            }
-
-            // Add the last way visited to waysTraversed
-            // waysTraversed.add(ways.get(targetIndex));
-
-            // Calculate the total distance traversed (e.g., sum of lengths of all ways)
-            for (Way way : waysTraversed) {
-                totalDistance += way.getLength();
-            }
-
-            // Store the total distance for the current direction
-            distances[direction] = totalDistance;
-            waysArray[direction] = waysTraversed.toArray(new Way[0]); // Convert the list of ways traversed to an array
+        if (index1 < 0 || index2 < 0 || index1 == index2) {
+            return null;
         }
 
+        Way[][] waysArray = new Way[2][];
+        double[] distances = new double[2];
+        int[][] ranges = { { index1, index2 }, { index2, index1 } };
+        for (int side = 0; side < 2; side++) {
+            List<Way> traversed = new ArrayList<>();
+            double total = 0;
+            // walk ring order from side start up to (excluding) the way starting at the
+            // other node; bounded by ring size so it can never loop forever
+            for (int i = ranges[side][0], steps = 0; i != ranges[side][1] && steps < size; i = (i + 1) % size, steps++) {
+                traversed.add(ways.get(i));
+                total += ways.get(i).getLength();
+            }
+            distances[side] = total;
+            waysArray[side] = traversed.toArray(new Way[0]);
+        }
         return new Pair<>(distances, waysArray);
     }
 
@@ -1159,11 +1470,30 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         return foundMembers;
     }
 
+    /**
+     * Ways whose bounding box touches the bounding box of the given ways. Only
+     * those can intersect them, so this avoids testing every way in the data set.
+     */
+    private Collection<Way> waysNear(Collection<Way> ways) {
+        BBox box = null;
+        for (Way w : ways) {
+            if (box == null) {
+                box = new BBox(w);
+            } else {
+                box.add(w.getBBox());
+            }
+        }
+        if (box == null || !box.isValid()) {
+            return Collections.emptyList();
+        }
+        return getLayerManager().getActiveDataSet().searchWays(box);
+    }
+
     public Relation getCrossingRelation(List<Way> offsetWays) {
 
         Set<Way> waysIntersectingWithOffsetWays = new HashSet<>();
         // Check ways that intersects with selected Way
-        NodeWayUtils.addWaysIntersectingWays(getLayerManager().getActiveDataSet().getWays(), offsetWays,
+        NodeWayUtils.addWaysIntersectingWays(waysNear(offsetWays), offsetWays,
                 waysIntersectingWithOffsetWays);
 
         // Collect Nodes at ends for check
@@ -1177,6 +1507,9 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         Set<Relation> parentRelations = OsmPrimitive.getParentRelations(waysIntersectingWithOffsetWays);
 
         for (Relation relation : parentRelations) {
+            if (relationsToKeep.contains(relation)) {
+                continue;
+            }
             // check if complete and check if Relation is fully crossed
             if (relation.getIncompleteMembers().size() == 0 && "multipolygon".equals(relation.get("type"))
                     && checkIfNodesOutsideMultipolygon(relation, endNodes)) {
@@ -1218,16 +1551,62 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                 clearSourceWays();
                 addSourceWay(nearestWay);
             } // else -> invalid modifier combination
-        } else if (mode == Mode.DRAGGING) {
-            // clearSourceWays();
-            MainApplication.getMap().statusLine.setDist(pWays.getWays());
         }
-
-        performCut();
 
         setMode(Mode.NORMAL);
         resetMouseTrackingState();
         temporaryLayer.invalidate();
+
+        if (pWays != null) {
+            // Either the cut completes or everything since the cut path is rolled back.
+            finishCut();
+        }
+    }
+
+    /**
+     * Adds the two previewed offset ways to the data set.
+     *
+     * @return {@code true} if there is exactly one way on each side of the cut path
+     */
+    boolean commitOffsetWays() {
+        if (currentOffset == 0) {
+            new Notification(tr("Cut width is zero. Drag further away from the cut path."))
+                    .setIcon(JOptionPane.INFORMATION_MESSAGE).show();
+            return false;
+        }
+        pWays.commit();
+        pWaysMirrored.commit();
+        if (pWays.getWays().size() != 1 || pWaysMirrored.getWays().size() != 1) {
+            new Notification(tr("Could not create parallel ways for this cut width. Try a smaller width."))
+                    .setIcon(JOptionPane.WARNING_MESSAGE).show();
+            return false;
+        }
+        List<Way> offsetWays = new ArrayList<>(pWays.getWays());
+        offsetWays.addAll(pWaysMirrored.getWays());
+        ds.setSelected(offsetWays);
+        return true;
+    }
+
+    private void finishCut() {
+        boolean completed = false;
+        try {
+            completed = commitOffsetWays() && performCut();
+        } catch (RuntimeException ex) {
+            Logging.error(ex);
+            JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                    tr("Polygon cut failed: {0}", ex.getMessage()));
+        }
+
+        if (!completed) {
+            rollbackToCutPath();
+            return;
+        }
+
+        pWays = null;
+        pWaysMirrored = null;
+        clearCutState(); // the cut path is consumed, nothing to discard on exit
+        MapFrame map = MainApplication.getMap();
+        map.selectMapMode(map.mapModeSelect);
     }
 
     private static void removeWayHighlighting(Collection<Way> ways) {
@@ -1316,15 +1695,16 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                 snappedRealD = closestWholeUnit + Math.signum(realD - closestWholeUnit) * snapDistance;
             }
         }
-        d = snappedRealD * (d / realD); // convert back to projected distance. (probably ok on small scales)
+        // convert back to projected distance. (probably ok on small scales)
+        d = realD == 0 ? 0 : snappedRealD * (d / realD);
         helperLineStart = nearestPointOnRefLine;
         helperLineEnd = enp;
         if (toTheRight) {
             d = -d;
         }
 
+        currentOffset = d;
         pWays.changeOffset(d);
-
         pWaysMirrored.changeOffset(-d);
 
         MapFrame map = MainApplication.getMap();
@@ -1424,15 +1804,12 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                 }
                 i++;
             }
+            // Not committed yet: since JOSM r19624 ParallelWays only creates the ways in
+            // commit(), using the last offset. The drag is shown as a preview and the ways
+            // are committed on mouse release, which works with older versions too.
             pWays = new ParallelWays(sourceWays, copyTags, referenceWayIndex);
-            pWays.commit();
             pWaysMirrored = new ParallelWays(sourceWays, copyTags, referenceWayIndex);
-            pWaysMirrored.commit();
-
-            List<Way> offsetWays = pWays.getWays();
-            offsetWays.addAll(pWaysMirrored.getWays());
-
-            getLayerManager().getEditDataSet().setSelected(offsetWays);
+            currentOffset = 0;
             return true;
         } catch (IllegalArgumentException e) {
             Logging.debug(e);
@@ -1529,6 +1906,52 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         }
     }
 
+    /** {@code ParallelWays.getOffsetPoints()}, {@code null} before JOSM r19624 */
+    private static final Method GET_OFFSET_POINTS = findOffsetPointsMethod();
+
+    private static Method findOffsetPointsMethod() {
+        try {
+            return ParallelWays.class.getMethod("getOffsetPoints");
+        } catch (NoSuchMethodException e) {
+            Logging.trace(e);
+            return null;
+        }
+    }
+
+    /** Points of the not yet committed offset way, for the preview. */
+    static List<EastNorth> getPreviewPoints(ParallelWays parallelWays) {
+        List<EastNorth> points = new ArrayList<>();
+        if (GET_OFFSET_POINTS != null) {
+            try {
+                for (Object point : (List<?>) GET_OFFSET_POINTS.invoke(parallelWays)) {
+                    points.add((EastNorth) point);
+                }
+            } catch (ReflectiveOperationException e) {
+                Logging.error(e);
+            }
+        } else {
+            for (Way way : parallelWays.getWays()) {
+                for (Node node : way.getNodes()) {
+                    points.add(node.getEastNorth());
+                }
+            }
+        }
+        return points;
+    }
+
+    private static void drawPreview(Graphics2D g, MapView mv, ParallelWays parallelWays) {
+        List<EastNorth> points = getPreviewPoints(parallelWays);
+        if (points.size() < 2) {
+            return;
+        }
+        MapViewPath path = new MapViewPath(mv);
+        path.moveTo(points.get(0));
+        for (EastNorth point : points.subList(1, points.size())) {
+            path.lineTo(point);
+        }
+        g.draw(path.computeClippedLine(g.getStroke()));
+    }
+
     private class ParallelWayLayer extends AbstractMapViewPaintable {
         @Override
         public void paint(Graphics2D g, MapView mv, Bounds bbox) {
@@ -1549,6 +1972,12 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
                 line.moveTo(helperLineStart);
                 line.lineTo(helperLineEnd);
                 g.draw(line.computeClippedLine(g.getStroke()));
+
+                if (pWays != null && pWaysMirrored != null) {
+                    g.setStroke(PREVIEW_STROKE);
+                    drawPreview(g, mv, pWays);
+                    drawPreview(g, mv, pWaysMirrored);
+                }
             }
         }
     }
