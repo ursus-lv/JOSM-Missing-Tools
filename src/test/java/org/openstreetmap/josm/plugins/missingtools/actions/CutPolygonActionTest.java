@@ -29,6 +29,7 @@ import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.data.osm.WaySegment;
 import org.openstreetmap.josm.gui.MapView;
 import org.openstreetmap.josm.plugins.missingtools.TestMap;
+import org.openstreetmap.josm.plugins.missingtools.utils.WayType;
 
 /**
  * Runs complete cuts on a forest from (0,0) to (1000,1000). The hole, if any, is
@@ -54,6 +55,8 @@ class CutPolygonActionTest {
 
     @BeforeEach
     void createMap() {
+        // Including tracks, which are off by default
+        WayType.getOptions().forEach(option -> WayType.setEnabled(option, true));
         map = new TestMap();
         west = map.node(-100, 500);
         action = new CutPolygonAction((MapView) null);
@@ -418,6 +421,78 @@ class CutPolygonActionTest {
         map.closedWay("landuse=meadow", west, east, map.node(500, 1500));
 
         assertCannotCut("same type", west, east);
+    }
+
+    @Test
+    void typeThatIsTurnedOffIsNotUsed() {
+        forest();
+        Node east = map.node(1100, 500);
+        road(east);
+        WayType.setEnabled(WayType.HIGHWAY_TRACK, false);
+
+        assertCannotCut("Found: highway=track / highway=track\n"
+                + "Turned off in the Missing Tools preferences: highway=track", west, east);
+    }
+
+    @Test
+    void roadsAreUsedWhenTracksAreTurnedOff() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node onRoad = map.node(500, 700);
+        Node onPath = map.node(700, 700);
+        road(east);
+        map.way("highway=residential", west, onRoad);
+        map.way("highway=service", onRoad, onPath);
+        map.way("highway=footway", onPath, east);
+        WayType.setEnabled(WayType.HIGHWAY_TRACK, false);
+
+        cut(west, east);
+
+        assertTrue(cutPathNodes.containsAll(List.of(onRoad, onPath)));
+        assertTwoForests();
+    }
+
+    @Test
+    void everyHighwayOptionTurnsOffItsOwnValues() {
+        Map<String, String> options = Map.of("residential", WayType.HIGHWAY_ROAD, "primary_link",
+                WayType.HIGHWAY_ROAD, "service", WayType.HIGHWAY_SERVICE, "track", WayType.HIGHWAY_TRACK,
+                "path", WayType.HIGHWAY_PATH, "steps", WayType.HIGHWAY_PATH);
+        options.forEach((value, option) -> {
+            Way way = map.way("highway=" + value, map.node(0, 0), map.node(1, 1));
+            assertTrue(WayType.matches(way, "highway"), value);
+            WayType.setEnabled(option, false);
+            assertFalse(WayType.matches(way, "highway"), value);
+            WayType.setEnabled(option, true);
+        });
+    }
+
+    @Test
+    void pathUsesAnotherTypeIfTheFirstIsTurnedOff() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node onRiver = map.node(500, 700);
+        road(east);
+        map.way("waterway=river", west, onRiver, east);
+        WayType.setEnabled(WayType.HIGHWAY_TRACK, false);
+
+        cut(west, east);
+
+        assertTrue(cutPathNodes.contains(onRiver));
+        assertTwoForests();
+    }
+
+    @Test
+    void untaggedWaysCanBeTurnedOff() {
+        forest();
+        Node east = map.node(1100, 500);
+        Node a = map.node(300, 500);
+        Node b = map.node(600, 500);
+        map.way("highway=track", west, a);
+        map.way("", a, b);
+        map.way("highway=track", b, east);
+        WayType.setEnabled(WayType.UNTAGGED, false);
+
+        assertCannotCut("not connected", west, east);
     }
 
     // ---- checks on Shift+X ----

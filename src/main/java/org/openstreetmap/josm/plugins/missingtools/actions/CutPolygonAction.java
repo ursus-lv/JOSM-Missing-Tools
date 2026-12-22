@@ -436,22 +436,24 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
         if (types.isEmpty()) {
             return cannotCut(tr("All selected nodes must be on ways of the same type (for example highway or waterway) "
                     + "or on untagged ways.\nFound: {0}", waypoints.stream()
-                            .map(node -> WayType.describe(node, border)).collect(Collectors.joining(" / "))));
+                            .map(node -> WayType.describe(node, border)).collect(Collectors.joining(" / ")))
+                    + disabledTypesHint());
         }
 
         // 6. the route can be used for cutting
         List<Node> routeNodes = findRoute(waypoints, target, types, border);
         if (routeNodes.isEmpty()) {
-            return cannotCut(types.contains(WayType.UNTAGGED)
+            return cannotCut((types.contains(WayType.UNTAGGED)
                     ? tr("The selected nodes are not connected by untagged ways.")
                     : tr("The selected nodes are not connected by ways of the same type ({0}) or untagged ways.",
-                            String.join(", ", types)));
+                            String.join(", ", types))) + disabledTypesHint());
         }
         if (!target.passesThrough(routeNodes)) {
             // The nodes stay selected, so only the third one has to be added
             return cannotCut(tr("The cutting path is outside multipolygon {0}.\n"
                     + "Also select a node inside the multipolygon that the path should go through, "
-                    + "then start Polygon Cut again. If the way has no node there, add one first.", relationName));
+                    + "then start Polygon Cut again. If the way has no node there, add one first.", relationName)
+                    + disabledTypesHint());
         }
         if (new HashSet<>(routeNodes).size() != routeNodes.size()) {
             // Offset ways would be degenerate
@@ -558,6 +560,12 @@ public class CutPolygonAction extends MapMode implements ModifierExListener {
             Collections.reverse(route);
         }
         return true;
+    }
+
+    /** Extra line for messages if the user turned way types off, otherwise empty. */
+    private static String disabledTypesHint() {
+        String disabled = WayType.describeDisabled();
+        return disabled.isEmpty() ? "" : "\n" + tr("Turned off in the Missing Tools preferences: {0}", disabled);
     }
 
     private boolean cannotCut(String reason) {
