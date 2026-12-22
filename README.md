@@ -39,6 +39,21 @@ You select two nodes, and the plugin finds the shortest route between them. If t
 5. If the cut fails, all intermediate changes are undone and the cut path stays, so you can drag again.
    Leaving the mode removes an unused cut path.
 
+#### Settings
+
+In **Preferences → Missing Tools** you can choose which ways the cut path may use: each type listed under [Technical details](#technical-details), and untagged ways. Changes apply to the next cut, without a restart.
+
+`highway` is split into four options:
+
+| Option | Values |
+|---|---|
+| highway: roads | all values not listed below |
+| highway=service | `service` |
+| highway=track | `track` |
+| highway: paths | `path`, `footway`, `cycleway`, `bridleway`, `steps` |
+
+Everything is on by default **except `highway=track`**. Turn it on to cut along tracks. The four options are still the same type, so a cut path can go from a road to a service way.
+
 #### What happens to neighbouring objects
 
 - If the border of the opened hole is an area of its own (for example a closed way with `landuse=meadow`), it becomes a **separate multipolygon** and keeps its shape and tags. `barrier`, `fence_type` and `source` stay on the ways.
@@ -52,7 +67,7 @@ You select two nodes, and the plugin finds the shortest route between them. If t
 
 #### Technical details
 
-- The route is the shortest one over existing ways, with a preference for staying near the straight line between the selected nodes. It only uses ways of the same type and untagged ways. The types are `highway`, `railway`, `waterway`, `power`, `man_made`, `aerialway`, `aeroway`, `barrier` and `natural`; the value does not matter. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
+- The route is the shortest one over existing ways, with a preference for staying near the straight line between the selected nodes. It only uses ways of the same type and untagged ways. The types are `highway`, `railway`, `waterway`, `power`, `man_made`, `aerialway`, `aeroway`, `barrier` and `natural`; the value does not matter. Types that are turned off in the settings are not used. Ways that belong to the multipolygon are not used, and `oneway` is ignored.
 - The multipolygon building and cleanup logic is partly adapted from the **reltoolbox** plugin:
   https://github.com/JOSM/josm-plugins/tree/master/reltoolbox
 
@@ -106,10 +121,11 @@ The finished plugin is `build/dist/JOSM Missing Tools.jar`.
 
 ### Tests
 
-The tests run the real cut code on small generated maps, without opening a JOSM window. They cover Cut Polygon only, not Unlink Polygon or mouse handling:
+The tests run the real cut code on small generated maps, without opening a JOSM window. They cover Cut Polygon and its settings only, not Unlink Polygon or mouse handling:
 
 - [`CutPolygonActionTest`](src/test/java/org/openstreetmap/josm/plugins/missingtools/actions/CutPolygonActionTest.java): complete cuts, undo and the checks on Shift + X
 - [`RoutingGraphTest`](src/test/java/org/openstreetmap/josm/plugins/missingtools/utils/RoutingGraphTest.java): finding the cut path
+- [`MissingToolsPreferenceSettingTest`](src/test/java/org/openstreetmap/josm/plugins/missingtools/MissingToolsPreferenceSettingTest.java): the settings tab
 
 To test against another JOSM version, use for example `./gradlew test -PjosmVersion=19545`.
 

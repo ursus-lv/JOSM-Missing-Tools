@@ -6,6 +6,7 @@ import org.openstreetmap.josm.gui.IconToggleButton;
 import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.MainMenu;
 import org.openstreetmap.josm.gui.MapFrame;
+import org.openstreetmap.josm.gui.preferences.PreferenceSetting;
 import org.openstreetmap.josm.plugins.Plugin;
 import org.openstreetmap.josm.plugins.PluginInformation;
 import org.openstreetmap.josm.plugins.missingtools.actions.CutPolygonAction;
@@ -25,6 +26,12 @@ public class MissingTools extends Plugin {
 
         MainMenu.add(toolsMenu, new UnlinkPolygonAction());
 
+    }
+
+    /** Adds the plugin's tab to the JOSM preferences. */
+    @Override
+    public PreferenceSetting getPreferenceSetting() {
+        return new MissingToolsPreferenceSetting();
     }
 
     /**
